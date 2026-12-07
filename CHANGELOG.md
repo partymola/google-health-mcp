@@ -71,6 +71,14 @@ This release makes syncs, imports and rebuilds more careful with your history. S
 
 ## 1.13.1 - 2026-12-22
 
+### Added
+
+- Opt-in write support behind `GOOGLE_HEALTH_MCP_WRITE=1` (off by default; read-only installs are unchanged):
+  - `health_log_food` logs an anonymous food entry (`nutrition-log`) with calories, optional macros, meal type and local time.
+  - `health_log_workout` logs a workout session (`exercise`) with exercise type, local start time, duration, and optional calories, distance and notes.
+  - `health_delete_logged_entry` deletes a food entry or workout created by this app by its short `entry_id`.
+  - Requests `nutrition.writeonly` and `activity_and_fitness.writeonly` during `auth` only when enabled, and `doctor` checks for missing write scopes and `GOOGLE_HEALTH_MCP_WRITE` typos.
+
 ### Fixed
 
 - `doctor` is fast again on a cache with a long sync history. It slowed down with every sync and could take minutes after a few months of hourly syncs. What it reports is unchanged.
