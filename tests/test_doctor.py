@@ -68,6 +68,12 @@ def _write_credentials(config_dir, expires_at=None, tokens=None):
     (config_dir / "google_tokens.json").write_text(json.dumps(stored))
 
 
+def _prose(finding):
+    """A finding's detail without the temp directory, whose name comes from the
+    host's temp root and the test's own, so it can spell what a test looks for."""
+    return finding.detail.replace(str(doctor.config.CONFIG_DIR.parent), "")
+
+
 class _FakeCursor:
     """Minimal stand-in for a sqlite3 cursor holding one row."""
 
@@ -311,7 +317,9 @@ def test_detects_a_missing_schema_column(setup_paths):
 
     findings = doctor.run_checks()
 
-    assert any("spo2" in f.detail and f.severity == doctor.FAIL for f in findings)
+    assert any(
+        f.name == "schema" and "spo2" in f.detail and f.severity == doctor.FAIL for f in findings
+    )
 
 
 def test_reports_silent_sync_failure_from_sync_log(setup_paths):
@@ -374,7 +382,7 @@ def test_a_client_id_that_is_not_googles_is_named_as_such(setup_paths):
     app = [f for f in doctor.run_checks() if f.name == "app config"]
 
     assert app and app[0].severity == doctor.FAIL
-    assert "client_id" in app[0].detail
+    assert "client_id" in _prose(app[0])
 
 
 def test_a_configured_google_install_is_not_told_it_is_unconfigured(setup_paths):
@@ -643,7 +651,7 @@ def test_reports_an_expired_access_token_without_calling_the_network(setup_paths
 
     findings = doctor.run_checks()
 
-    assert any("expired" in f.detail.lower() for f in findings)
+    assert any(f.name == "access token" and "expired" in f.detail for f in findings)
 
 
 def test_reports_database_freshness(setup_paths):
@@ -656,7 +664,7 @@ def test_reports_database_freshness(setup_paths):
 
     findings = doctor.run_checks()
 
-    assert any("2026-03-10" in f.detail for f in findings)
+    assert any(f.name == "cache" and "2026-03-10" in f.detail for f in findings)
 
 
 def test_opens_the_database_read_only(setup_paths):
@@ -1164,7 +1172,7 @@ def test_a_free_callback_port_is_silent(setup_paths):
 def test_an_empty_path_variable_is_not_reported_as_the_default(setup_paths, monkeypatch):
     """config.py reads the variable raw, so empty is still an override."""
     monkeypatch.setenv("GOOGLE_HEALTH_MCP_DB_PATH", "")
-    detail = _findings_named(doctor.check_environment(), "database path")[0].detail
+    detail = _prose(_findings_named(doctor.check_environment(), "database path")[0])
     assert "default" not in detail
     assert "empty" in detail
 
@@ -1324,7 +1332,7 @@ class TestASeriesThatHasStopped:
         conn.commit()
         conn.close()
 
-        assert not [f for f in doctor.run_checks() if "spo2" in f.detail], (
+        assert not [f for f in doctor.run_checks() if "spo2" in _prose(f)], (
             "a type that was never dense was reported as having stopped"
         )
 
@@ -1341,7 +1349,7 @@ class TestASeriesThatHasStopped:
 
         findings = doctor.run_checks()
 
-        assert not [f for f in findings if "weight" in f.detail], (
+        assert not [f for f in findings if "weight" in _prose(f)], (
             "a type that was always sporadic was reported as having stopped"
         )
 
@@ -1380,7 +1388,7 @@ class TestASeriesThatHasStopped:
         conn.close()
 
         last_row = self._days(0, 30)[-1]
-        fixes = [f.fix for f in doctor.run_checks() if "hrv" in f.detail and f.fix]
+        fixes = [f.fix for f in doctor.run_checks() if "hrv" in _prose(f) and f.fix]
         assert fixes
         for fix in fixes:
             # The date as well as the flag: `--since 1970-01-01` also carries
@@ -1401,7 +1409,7 @@ class TestASeriesThatHasStopped:
         conn.commit()
         conn.close()
 
-        assert not [f for f in doctor.run_checks() if "food_log" in f.detail], (
+        assert not [f for f in doctor.run_checks() if "food_log" in _prose(f)], (
             "a logging habit that ended was reported as a fault"
         )
 
@@ -1434,7 +1442,7 @@ class TestASeriesThatHasStopped:
         conn.commit()
         conn.close()
 
-        assert not [f for f in doctor.run_checks() if "hrv" in f.detail], (
+        assert not [f for f in doctor.run_checks() if "hrv" in _prose(f)], (
             "a row on the first day of the recent window counts as recent"
         )
 
@@ -1465,7 +1473,7 @@ class TestASeriesThatHasStopped:
 
         findings = doctor.run_checks()
 
-        assert not [f for f in findings if "food_log" in f.detail]
+        assert not [f for f in findings if "food_log" in _prose(f)]
 
     def test_a_dense_series_still_filling_is_not_reported(self, setup_paths):
         _config_dir, db_path = setup_paths
@@ -1478,7 +1486,7 @@ class TestASeriesThatHasStopped:
 
         findings = doctor.run_checks()
 
-        assert not [f for f in findings if "hrv" in f.detail]
+        assert not [f for f in findings if "hrv" in _prose(f)]
 
     def test_the_longest_normal_gap_is_not_reported(self, setup_paths):
         """The pattern that decides the window.
@@ -1499,7 +1507,7 @@ class TestASeriesThatHasStopped:
 
         findings = doctor.run_checks()
 
-        assert not [f for f in findings if "skin_temperature" in f.detail]
+        assert not [f for f in findings if "skin_temperature" in _prose(f)]
 
 
 class TestASeriesThisSyncHasNeverFilled:
