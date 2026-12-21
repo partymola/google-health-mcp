@@ -53,7 +53,7 @@ Designed for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and o
 
 ## Requirements
 
-- Python 3.13+ (tested in CI on 3.13, 3.14 and 3.15 on Linux and Windows, and on 3.15 on macOS)
+- Python 3.13+ (tested in CI on 3.13, 3.14 and 3.15 on Linux and Windows, and on 3.15 on Intel macOS)
 - A Google account with health data, and a Google Cloud project to authorise against. **No billing account is needed** - the console offers a free trial throughout setup and you can decline all of it.
 
 ## Setup
