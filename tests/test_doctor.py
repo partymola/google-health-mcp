@@ -798,6 +798,84 @@ def test_a_type_that_recovered_is_not_still_reported_as_failing(setup_paths):
     assert not [f for f in findings if f.name == "sync log" and f.severity == doctor.FAIL]
 
 
+def _log_at(conn, synced_at, data_type, status):
+    conn.execute(
+        "INSERT INTO sync_log (synced_at, data_type, status) VALUES (?, ?, ?)",
+        (synced_at, data_type, status),
+    )
+
+
+def test_an_old_failure_sharing_another_types_newest_time_is_not_reported(setup_paths):
+    """Each type is judged on its own newest row, not on any type's."""
+    _config_dir, db_path = setup_paths
+    conn = db.get_db(db_path)
+    _log_at(conn, "2026-03-01T00:00:00+00:00", "sleep", "error")
+    _log_at(conn, "2026-03-01T00:00:00+00:00", "hrv", "ok")
+    _log_at(conn, "2026-03-02T00:00:00+00:00", "sleep", "ok")
+    conn.commit()
+    conn.close()
+
+    (finding,) = doctor.check_sync_health()
+
+    assert finding.severity == doctor.OK
+
+
+@pytest.mark.parametrize("statuses", [("ok", "error"), ("error", "ok")])
+def test_a_failure_tied_for_newest_is_reported(setup_paths, statuses):
+    _config_dir, db_path = setup_paths
+    conn = db.get_db(db_path)
+    for status in statuses:
+        _log_at(conn, "2026-03-01T00:00:00+00:00", "sleep", status)
+    conn.commit()
+    conn.close()
+
+    (finding,) = doctor.check_sync_health()
+
+    assert finding.severity == doctor.WARN
+
+
+def test_a_failing_type_is_not_hidden_by_another_that_synced_later(setup_paths):
+    _config_dir, db_path = setup_paths
+    conn = db.get_db(db_path)
+    _log_at(conn, "2026-03-01T00:00:00+00:00", "sleep", "error")
+    _log_at(conn, "2026-03-02T00:00:00+00:00", "hrv", "ok")
+    conn.commit()
+    conn.close()
+
+    (finding,) = doctor.check_sync_health()
+
+    assert finding.severity == doctor.WARN
+    assert "sleep" in finding.detail
+
+
+def test_the_sync_log_check_does_not_rescan_the_log_for_every_row(setup_paths, monkeypatch):
+    """The log grows with every sync, so the check's cost must not grow with its square.
+
+    SQLite's own work is capped rather than timed, so a slow machine cannot
+    fail this. Past the cap the query is interrupted and nothing is reported.
+    """
+    _config_dir, db_path = setup_paths
+    row_count = 3000
+    conn = db.get_db(db_path)
+    for i in range(row_count):
+        _log_at(conn, f"2026-03-01T00:00:00.{i:06d}+00:00", ("sleep", "hrv")[i % 2], "ok")
+    conn.commit()
+    conn.close()
+
+    real_open = doctor._open_db_readonly
+
+    @contextmanager
+    def open_with_capped_work(path):
+        with real_open(path) as conn:
+            # Interrupts at the first call, after this many SQLite instructions.
+            conn.set_progress_handler(lambda: 1, row_count * 200)
+            yield conn
+
+    monkeypatch.setattr(doctor, "_open_db_readonly", open_with_capped_work)
+
+    assert [f.severity for f in doctor.check_sync_health()] == [doctor.OK]
+
+
 def test_warns_when_the_cache_has_stopped_updating(setup_paths):
     _config_dir, db_path = setup_paths
     db_path.parent.mkdir(parents=True)

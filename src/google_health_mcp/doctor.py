@@ -979,9 +979,9 @@ def check_sync_health() -> list[Finding]:
             # NOW. Counting failures over a window instead would keep reporting
             # a problem that was fixed weeks ago, until enough rows aged out.
             rows = conn.execute(
-                "SELECT data_type, status, notes, synced_at FROM sync_log s "
-                "WHERE synced_at = (SELECT MAX(synced_at) FROM sync_log "
-                "                   WHERE data_type = s.data_type)"
+                "SELECT data_type, status, notes, synced_at FROM sync_log "
+                "WHERE (data_type, synced_at) IN "
+                "(SELECT data_type, MAX(synced_at) FROM sync_log GROUP BY data_type)"
             ).fetchall()
     except sqlite3.DatabaseError:
         return []

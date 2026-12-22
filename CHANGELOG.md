@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `doctor` is fast again on a cache with a long sync history. It slowed down with every sync and could take minutes after a few months of hourly syncs. What it reports is unchanged.
 - When a client connects, the server now tells it which version it is.
 
 ### Packaging
