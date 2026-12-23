@@ -9,6 +9,8 @@ holds for them.
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 
 from .. import api, auth, config, db
@@ -18,6 +20,29 @@ logger = logging.getLogger(__name__)
 #: Written into every row this module stores. The provider of the most recent
 #: write, not of the row - the upsert keeps columns a writer does not name.
 PROVIDER = "google"
+
+_unreadable_points: ContextVar[list | None] = ContextVar("unreadable_points", default=None)
+
+
+@contextmanager
+def noting_unreadable():
+    """A list that gains an entry for each point a handler run inside cannot read.
+
+    A rebuild removes what an answer lacks, so it has to know when an answer
+    held a point that stored nothing.
+    """
+    noted: list = []
+    token = _unreadable_points.set(noted)
+    try:
+        yield noted
+    finally:
+        _unreadable_points.reset(token)
+
+
+def _note_unreadable() -> None:
+    noted = _unreadable_points.get()
+    if noted is not None:
+        noted.append(True)
 
 
 def _number(value, cast):
@@ -87,6 +112,7 @@ def _remove_absent(conn, table: str, start, end, held: set, key_of, unreadable: 
     point may be one already stored. Returns the rows removed.
     """
     if unreadable:
+        _note_unreadable()
         logger.info("kept every stored %s row: the answer held a point it could not read", table)
         return 0
     stored = db.rows_written_by(conn, table, PROVIDER, start.isoformat(), end.isoformat())
@@ -120,6 +146,7 @@ def _withdraw_absent(
     removed. Returns the rows changed or removed.
     """
     if unreadable:
+        _note_unreadable()
         logger.info("kept every stored %s row: the answer held a point it could not read", table)
         return 0
     changed = 0
@@ -179,9 +206,11 @@ def _daily_rows(
     for point in api.list_google_data_points(data_type, *_window(start, end)):
         payload = point.get(field)
         if not isinstance(payload, dict):
+            _note_unreadable()
             continue
         day = _date(payload)
         if day is None:
+            _note_unreadable()
             logger.debug("%s point carried no date", data_type)
             continue
         columns = build(payload)
@@ -193,6 +222,7 @@ def _daily_rows(
         # an import left on days Google is quieter about.
         measured = {name: value for name, value in columns.items() if value is not None}
         if not set(measured) - qualifiers:
+            _note_unreadable()
             continue
         # Named even when absent, and only once a measurement is found: a
         # qualifier, a source or a value only Google writes belongs to this
@@ -257,11 +287,10 @@ def sync_heart_rate_zones(conn, start, end) -> int:
         "daily-heart-rate-zones", *_window(start, end), view="reconcile"
     )
     for point in points:
-        payload = point.get("dailyHeartRateZones")
-        if not isinstance(payload, dict):
-            continue
+        payload = _object(point.get("dailyHeartRateZones"))
         day, zones = _date(payload), payload.get("heartRateZones")
         if day is None or not isinstance(zones, list) or not zones:
+            _note_unreadable()
             continue
         db.save_heart_rate_zones(
             conn, {"date": day, "zone_boundaries": json.dumps(zones), "provider": PROVIDER}
@@ -387,6 +416,11 @@ def _rollup_date(point: dict) -> str | None:
     return _date((point or {}).get("civilStartTime") or {})
 
 
+def _only_dated(point: dict) -> bool:
+    """Whether a rollup point carries its times alone, which Google documents as no data."""
+    return set(point) <= {"civilStartTime", "civilEndTime"}
+
+
 #: The only quantities where nothing measured and zero are the same thing.
 #: A day can genuinely have no steps and no floors climbed; it cannot
 #: genuinely have no heart rate. Naming them means adding a type forces the
@@ -423,6 +457,7 @@ def _rollup_values(
         day = _rollup_date(point)
         payload = point.get(field)
         if day is None:
+            _note_unreadable()
             if skipped is not None:
                 skipped.append(point)
             continue
@@ -433,6 +468,8 @@ def _rollup_values(
             values[day] = 0
         elif seen is not None:
             seen.add(day)
+        elif not _only_dated(point):
+            _note_unreadable()
     return values
 
 
@@ -511,6 +548,8 @@ def sync_azm(conn, start, end) -> int:
         day = _rollup_date(point)
         payload = point.get("activeZoneMinutes")
         if day is None or not isinstance(payload, dict):
+            if day is None or not _only_dated(point):
+                _note_unreadable()
             continue
         measured = {
             column: value
@@ -522,6 +561,7 @@ def sync_azm(conn, start, end) -> int:
         # returns as an entry and compare mode counts, and stamps `provider`
         # over whatever wrote the day's values.
         if not measured:
+            _note_unreadable()
             continue
         row = {
             "date": day,
@@ -583,10 +623,12 @@ def sync_sleep(conn, start, end) -> int:
     for point in api.list_google_data_points("sleep", *_window(start, end)):
         payload = point.get("sleep")
         if not isinstance(payload, dict):
+            _note_unreadable()
             continue
         interval = payload.get("interval") or {}
         night = _local_date(interval.get("endTime"), interval.get("endUtcOffset"))
         if night is None:
+            _note_unreadable()
             continue
         summary = payload.get("summary") or {}
 
@@ -629,10 +671,12 @@ def sync_sleep_sessions(conn, start, end) -> int:
         payload = point.get("sleep")
         identifier = point.get("name")
         if not isinstance(payload, dict) or not isinstance(identifier, str) or not identifier:
+            _note_unreadable()
             continue
         interval = payload.get("interval") or {}
         night = _local_date(interval.get("endTime"), interval.get("endUtcOffset"))
         if night is None:
+            _note_unreadable()
             continue
         db.save_sleep_session(
             conn,
@@ -821,6 +865,7 @@ def _store_day_lists(
         payload = point.get(field)
         day = day_of(payload) if isinstance(payload, dict) else None
         if day is None:
+            _note_unreadable()
             unreadable = True
             continue
         if not first <= day <= last:
@@ -1065,6 +1110,7 @@ def sync_exercises(conn, start, end) -> int:
         db.save_exercise(conn, identifier, row)
         count += 1
     if unreadable:
+        _note_unreadable()
         logger.info("kept every stored exercises row: the answer held a point it could not read")
     else:
         stored = db.rows_written_by(conn, "exercises", PROVIDER, start.isoformat(), end.isoformat())
@@ -1101,10 +1147,12 @@ def sync_ecg(conn, start, end) -> int:
         reading = point.get("electrocardiogram")
         identifier = point.get("name")
         if not isinstance(reading, dict) or not identifier:
+            _note_unreadable()
             continue
         interval = reading.get("interval") or {}
         day = _local_date(interval.get("startTime"), interval.get("startUtcOffset"))
         if day is None:
+            _note_unreadable()
             continue
 
         samples = reading.get("waveformSamples")
@@ -1146,10 +1194,12 @@ def sync_irn(conn, start, end) -> int:
         alert = point.get("irregularRhythmNotification")
         identifier = point.get("name")
         if not isinstance(alert, dict) or not identifier:
+            _note_unreadable()
             continue
         interval = alert.get("interval") or {}
         day = _local_date(interval.get("startTime"), interval.get("startUtcOffset"))
         if day is None:
+            _note_unreadable()
             continue
         windows = alert.get("alertWindows")
         db.save_irn(
@@ -1322,12 +1372,11 @@ def sync_height(conn, start, end) -> int:
     count = 0
     until = _window(start, end)[1]
     for point in api.list_google_data_points("height", _HEIGHT_HISTORY_START, until):
-        payload = point.get("height")
-        if not isinstance(payload, dict):
-            continue
+        payload = _object(point.get("height"))
         day, stamp = _civil(payload)
         millimetres = _number(payload.get("heightMillimeters"), int)
         if day is None or millimetres is None:
+            _note_unreadable()
             continue
         db.save_height(
             conn, {"datetime": stamp, "date": day, "height_mm": millimetres, "provider": PROVIDER}

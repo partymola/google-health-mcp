@@ -15,6 +15,7 @@ import pytest
 
 from google_health_mcp import api, db
 from google_health_mcp.tools import google_sync, sync_tools
+from tests.conftest import dated_but_empty
 
 # Fictional throughout.
 
@@ -447,6 +448,112 @@ def test_the_tables_left_to_their_sync_are_the_ones_it_removes_from(tmp_path, dt
     conn.close()
     removed_by_its_sync = _rows(path, table) == []
     assert removed_by_its_sync == (table in sync_tools._SWEPT_TABLES - {"exercise_routes"})
+
+
+class TestAPointItCouldNotRead:
+    """A point the handler skipped may be the one a stored row came from."""
+
+    #: Routes are left out: a rebuild never removes one on its own.
+    _TYPES = [
+        t for t in google_sync.GOOGLE_SYNC_HANDLERS if db.table_for(t) and t != "exercise_routes"
+    ]
+    _NOT_SWEPT = [t for t in _TYPES if db.table_for(t) not in sync_tools._SWEPT_TABLES]
+    #: The types that store nothing for a point with a date and no value.
+    _NEEDING_A_VALUE = [
+        "heart_rate",
+        "heart_rate_zones",
+        "spo2",
+        "hrv",
+        "breathing_rate",
+        "skin_temperature",
+        "cardio_fitness",
+        "activity",
+        "azm",
+        "height",
+    ]
+
+    def _rebuilt(self, tmp_path, dtype, point_of):
+        """What is left of a stored row, and the note, when Google answers `point_of(field)`."""
+        table, path = db.table_for(dtype), tmp_path / "cache.db"
+        _write(path, table, _a_row_of(table))
+        answer = {t.path: [point_of(t.field)] for t in api.GOOGLE_TYPES.values()}
+        with patch.object(db, "DB_PATH", path):
+            report = _rebuild_with([dtype], lists=answer, rollups=answer)
+        kept = [r for r in _rows(path, table) if r["date"] == "2026-03-12"]
+        return len(kept), report["types"][dtype].get("note", "")
+
+    @pytest.mark.parametrize("dtype", _TYPES)
+    def test_an_empty_point_removes_nothing_and_says_so(self, tmp_path, dtype):
+        kept, note = self._rebuilt(tmp_path, dtype, lambda field: {})
+        assert (kept, "could not read" in note) == (1, True)
+
+    @pytest.mark.parametrize("dtype", _NOT_SWEPT)
+    def test_a_point_with_no_date_removes_nothing_and_says_so(self, tmp_path, dtype):
+        kept, note = self._rebuilt(tmp_path, dtype, lambda field: {"name": "p", field: {}})
+        assert (kept, "could not read" in note) == (1, True)
+
+    @pytest.mark.parametrize("dtype", _NEEDING_A_VALUE)
+    def test_a_point_with_no_value_removes_nothing_and_says_so(self, tmp_path, dtype):
+        kept, note = self._rebuilt(tmp_path, dtype, dated_but_empty)
+        assert (kept, "could not read" in note) == (1, True)
+
+    @pytest.mark.parametrize(
+        "dtype,path,value",
+        [
+            ("activity", "steps", {"steps": {"countSum": "960"}}),
+            (
+                "azm",
+                "active-zone-minutes",
+                {"activeZoneMinutes": {"sumInPeakHeartZone": "2"}},
+            ),
+        ],
+        ids=["activity", "azm"],
+    )
+    @pytest.mark.parametrize("renamed", [False, True], ids=["no-data", "renamed"])
+    def test_a_rollup_point_with_only_its_times_says_the_day_has_no_data(
+        self, cache, dtype, path, value, renamed
+    ):
+        """Google documents that shape as no data; any other field is one it could not read."""
+        _write(cache, dtype, {**_a_row_of(dtype), "date": "2026-03-12"})
+        times = {
+            name: {"date": {"year": 2026, "month": 3, "day": 12}}
+            for name in ("civilStartTime", "civilEndTime")
+        }
+        silent = {**times, **({"renamedField": {}} if renamed else {})}
+        reads = {"civilStartTime": {"date": {"year": 2026, "month": 3, "day": 13}}, **value}
+        report = _rebuild_with([dtype], rollups={path: [silent, reads]})["types"][dtype]
+        assert [r["date"] for r in report["removed"]] == ([] if renamed else ["2026-03-12"])
+        assert ("could not read" in report.get("note", "")) == renamed
+
+    def test_a_row_is_kept_even_when_the_rest_of_the_answer_reads(self, cache):
+        renamed = _resting(12, 60)
+        renamed["dailyRestingHeartRate"]["rate"] = renamed["dailyRestingHeartRate"].pop(
+            "beatsPerMinute"
+        )
+        heart = _rebuild([renamed, _resting(13, 63)], apply=True)["types"]["heart_rate"]
+        assert heart["removed"] == []
+        assert _stored(cache) == {**_BEFORE, "2026-03-13": 63}
+
+    def test_it_holds_back_only_its_own_type(self, cache):
+        _write(cache, "hrv", {"date": "2026-03-12", "daily_rmssd": 30.0, "provider": "google"})
+        hrv = {
+            "dailyHeartRateVariability": {
+                "date": {"year": 2026, "month": 3, "day": 13},
+                "averageHeartRateVariabilityMilliseconds": 31.0,
+            }
+        }
+        report = _rebuild_with(
+            ["heart_rate", "hrv"],
+            lists={
+                "daily-resting-heart-rate": [{}, _resting(13, 63)],
+                "daily-heart-rate-variability": [hrv],
+            },
+        )
+        assert report["types"]["heart_rate"]["removed"] == []
+        assert [r["date"] for r in report["types"]["hrv"]["removed"]] == ["2026-03-12"]
+        assert "note" not in report["types"]["hrv"]
+        # And nothing goes on collecting once the rebuild is over.
+        assert google_sync._unreadable_points.get() is None
 
 
 def test_a_compressed_column_is_named_not_sent(cache):

@@ -383,13 +383,16 @@ def rebuild(
     removes what Google dropped, that sync's own removal is left to stand,
     the day either side included. A type whose fetch wrote nothing for
     [since, until] has nothing removed: an answer holding nothing this
-    package could store is no evidence that every row went. Rows an import
-    wrote and Google never did are not touched. The result lists each row
-    that went and each that changed, with its values before and after.
-    Without `apply` the work runs on an in-memory copy and the cache is left
-    as it was, so the result is a preview. A type whose fetch fails has
-    nothing removed. A rebuild stopped part-way leaves its dates as far as
-    it got, and running it again completes them.
+    package could store is no evidence that every row went. Nor has a type
+    whose answer held a point its handler could not read, since that point
+    may be one already stored; on the tables a sync removes from, only a
+    point it cannot match to a row counts. Rows an import wrote and Google never did are
+    not touched. The result lists each row that went and each that changed,
+    with its values before and after. Without `apply` the work runs on an
+    in-memory copy and the cache is left as it was, so the result is a
+    preview. A type whose fetch fails has nothing removed. A rebuild stopped
+    part-way leaves its dates as far as it got, and running it again
+    completes them.
     """
     today = date.today()
 
@@ -428,6 +431,15 @@ def rebuild(
             before[dtype] = db.rows_written_by(target, table, provider, seen_first, seen_last)
             db.watch_writes(target, table)
         outcome: dict = {}
+        unreadable: dict[str, list] = {}
+
+        def _noting(dtype):
+            def run(*args):
+                with google_sync.noting_unreadable() as unreadable[dtype]:
+                    return handlers[dtype](*args)
+
+            return run
+
         _run_sync_types(
             target,
             list(before),
@@ -436,11 +448,17 @@ def rebuild(
             fetch_end,
             today,
             30,
-            handlers,
+            {dtype: _noting(dtype) for dtype in before},
             compact=False,
         )
         succeeded = [d for d in before if outcome.get(d, {}).get("status") == "ok"]
         for dtype in succeeded:
+            if unreadable[dtype]:
+                notes[dtype] = (
+                    "Google's answer held something this type could not read, "
+                    "so nothing was removed."
+                )
+                continue
             table = db.table_for(dtype)
             if table in _SWEPT_TABLES:
                 continue
@@ -500,13 +518,14 @@ async def health_rebuild(
     a row Google sent before and no longer holds is removed. A removed row
     loses any imported value it carried, and the reply lists it with every
     value. Where Google still holds a row, an imported value beside Google's
-    stays. History only an import wrote is never touched. A type whose fetch
-    brings back nothing it can store keeps its rows, and says so in a note.
-    A daily weight or body-fat figure synced before release 1.13.0 stays
-    even after its readings are deleted. Without apply nothing is changed:
-    the reply is a preview. Show the person what it lists before running it
-    again with apply=True. A preview copies the cache into memory and makes
-    the same requests to Google as applying does.
+    stays. History only an import wrote is never touched. Outside the types a
+    person logs by hand, one whose fetch brings back nothing it can store, or
+    anything it cannot read, keeps its rows, and says so in a note. A daily
+    weight or body-fat figure synced before release 1.13.0 stays even after
+    its readings are deleted. Without apply nothing is changed: the reply is a
+    preview. Show the person what it lists before running it again with
+    apply=True. A preview copies the cache into memory and makes the same
+    requests to Google as applying does.
 
     Args:
         since: First date to rebuild, "YYYY-MM-DD". Required.

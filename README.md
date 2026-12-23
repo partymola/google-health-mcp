@@ -244,7 +244,8 @@ A row Google sent before and no longer holds goes. If an import also put a value
 
 Some things a rebuild leaves as they are:
 
-- A type whose answer holds nothing it can store for those dates keeps its rows. Where it had rows there, the report says so in a `note`, since an answer like that is more likely a fault than every reading gone.
+- A type whose answer holds nothing it can store for those dates keeps its rows, except the types you log by hand, where an empty answer means you deleted them. Where it had rows there, the report says so in a `note`, since an answer like that is more likely a fault than every reading gone.
+- A type whose answer holds something the rebuild cannot read keeps its rows too, and the report's `note` says so. For the types you log by hand, an entry it can still match to its row or its day keeps only that one, with no note.
 - A route already held is not fetched again. It goes only with its workout.
 - A daily weight or body-fat figure synced before 1.13.0 stays after you delete every reading behind it. The readings themselves go.
 
