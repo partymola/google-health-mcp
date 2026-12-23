@@ -298,6 +298,9 @@ def refresh_before_query(
     result = run_sync(list(data_types), since=start.isoformat(), until=end.isoformat())
     for name in data_types:
         status = result.get(name, {}).get("status")
+        if status == "skipped":
+            # Nothing was fetched, so this message holds permission names alone.
+            raise LiveRefreshFailed(f"live refresh of {name} skipped: {result[name]['message']}")
         if status != "ok":
             # The status word only. These paths carry API responses, and the
             # accompanying notes are not this function's to widen.

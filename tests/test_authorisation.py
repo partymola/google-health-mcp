@@ -11,12 +11,16 @@ import json
 import os
 import sys
 import time
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
-from google_health_mcp import auth, cli, config, db, doctor
+from google_health_mcp import auth, cli, config, db, doctor, helpers
+from google_health_mcp.errors import LiveRefreshFailed
 from google_health_mcp.helpers import missing_scopes_note, require_auth
+from google_health_mcp.mcp_instance import mcp
 from google_health_mcp.tools import google_sync, sync_tools
 
 _SOME = list(config.GOOGLE_SCOPE_READERS)[:2]
@@ -328,6 +332,32 @@ class TestAMissingScopeSkipsRatherThanFails:
         self._sync(_granted(*held), ["exercise_routes"], {"exercise_routes": lambda c, s, e: 0})
         (finding,) = doctor.check_sync_health()
         assert finding.severity == doctor.OK
+
+    async def test_a_live_query_says_which_permission_and_what_to_run(self, db_path, monkeypatch):
+        """Through the server, which is where an error's text can be lost."""
+        for path in ("GOOGLE_CLIENT_PATH", "GOOGLE_TOKENS_PATH"):
+            monkeypatch.setattr(helpers, path, db_path.parent)
+        held = [s for s in config.GOOGLE_SCOPE_READERS if s != "ecg"]
+        with (
+            patch.object(sync_tools.auth, "granted_scopes", return_value=_granted(*held)),
+            pytest.raises(ToolError) as caught,
+        ):
+            await mcp.call_tool("health_get_ecg", {"live": True})
+        assert str(caught.value).endswith(
+            "live refresh of ecg skipped: permission not granted (ecg); run google-health-mcp auth"
+        )
+
+    def test_a_live_query_of_a_trimmed_type_does_not_say_to_sign_in(self, db_path, monkeypatch):
+        trimmed = {k: v for k, v in config.GOOGLE_SCOPE_READERS.items() if k != "ecg"}
+        monkeypatch.setattr(config, "GOOGLE_SCOPE_READERS", trimmed)
+        with (
+            patch.object(sync_tools.auth, "granted_scopes", return_value=_granted(*trimmed)),
+            pytest.raises(LiveRefreshFailed) as caught,
+        ):
+            sync_tools.refresh_before_query("ecg", date(2026, 3, 1), date(2026, 3, 5), live=True)
+        assert str(caught.value) == (
+            "live refresh of ecg skipped: permission not requested by this install (ecg)"
+        )
 
     def test_a_scope_trimmed_from_the_request_skips_its_types(self, db_path, monkeypatch):
         """The README's way to ask for fewer permissions; without this each

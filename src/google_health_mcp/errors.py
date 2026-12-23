@@ -61,5 +61,7 @@ class LiveRefreshFailed(GoogleHealthError, RuntimeError):
 
     A `RuntimeError` because `tests/test_refresh_before_query.py` catches that.
     Its message carries the data type and the sync's status word, never the
-    notes, since these paths handle API responses.
+    notes, since these paths handle API responses. A type skipped for a
+    permission is the exception: it was never fetched, so its note says only
+    which permission is missing and what to do.
     """
