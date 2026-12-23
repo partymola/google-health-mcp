@@ -716,27 +716,35 @@ def _civil(payload: dict) -> tuple[str | None, str | None]:
     return day, stamp
 
 
-def _samples(data_type: str, field: str, start, end, skipped: list):
-    """Each readable sample in the window; `skipped` collects the rest."""
+def _samples(data_type: str, field: str, start, end, skipped: list) -> list[tuple]:
+    """Each readable sample in the window, newest first; `skipped` collects the rest.
+
+    Sorted here, so which reading a day keeps does not depend on the order
+    Google lists them in. Readings of one second keep the order they came in.
+    """
+    samples = []
     for point in api.list_google_data_points(data_type, *_window(start, end)):
         payload = point.get(field)
         day, stamp = _civil(payload) if isinstance(payload, dict) else (None, None)
         if day is None:
             skipped.append(point)
             continue
-        yield day, stamp, payload
+        samples.append((day, stamp, payload))
+    return sorted(samples, key=lambda sample: sample[1], reverse=True)
 
 
 def sync_weight(conn, start, end) -> int:
     """Weight and body fat: two data types, one row a day.
 
     They are recorded by the same event on the scales, so a reading of each
-    belongs in one row. `bmi` is never written - Google reports height and
-    weight but no BMI, and computing one would put a derived value in a
-    column holding measured ones. A day whose weigh-ins or body-fat readings
-    were all deleted has that figure withdrawn. An import writes this table
-    too, so `google_columns` lists which columns Google wrote, and only those
-    are ever withdrawn; an imported figure on the same day stays.
+    belongs in one row. Each is the day's first reading with a value: the
+    samples come newest first, so the last one written is the earliest.
+    `bmi` is never written - Google reports height and weight but no BMI, and
+    computing one would put a derived value in a column holding measured
+    ones. A day whose weigh-ins or body-fat readings were all deleted has
+    that figure withdrawn. An import writes this table too, so
+    `google_columns` lists which columns Google wrote, and only those are
+    ever withdrawn; an imported figure on the same day stays.
     """
     days: dict[str, dict] = {}
     # A day a reading arrived for is a day Google still holds, even when the

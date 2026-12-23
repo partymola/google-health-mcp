@@ -29,8 +29,9 @@ async def health_get_weight(
             Default: today.
         live: If true, re-fetch this window from the API before reading the cache.
 
-    Returns one entry per day with weight_kg, bmi, fat_pct. Every individual
-    weigh-in is in health_get_weight_readings.
+    Returns one entry per day with weight_kg, bmi, fat_pct. A synced day
+    holds the day's first weigh-in and first body-fat reading. Every
+    individual weigh-in is in health_get_weight_readings.
     """
     start, end = parse_date(start_date, end_date, default_days=30)
 

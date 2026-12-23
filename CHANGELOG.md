@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A day's steps, distance, floors or calories that arrive in a form the sync cannot read are left out, and the value already stored stays. They were stored as 0. A day Google reports as empty is still 0.
 - A rebuild no longer removes days Google still lists but sends in a form it cannot read. When an answer holds anything like that, the rebuild removes nothing for that type and says so in the report's `note`.
 - East of UTC, `health_get_ecg` with `live=True` finds an ECG taken early on the first day asked for. Google files such a reading under the day before, so it was missed.
+- On a day with several weigh-ins or body-fat readings, `health_get_weight` always gives the first of the day, and its description now says so. It gave whichever Google listed last, which is the day's first when Google lists the newest first, as it documents. Every reading is still in `health_get_weight_readings`.
 
 ## 1.13.1 - 2026-12-22
 

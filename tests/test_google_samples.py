@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
+import google_health_mcp.cli  # noqa: F401 - registers every tool module
 from google_health_mcp import db
+from google_health_mcp.mcp_instance import mcp
 from google_health_mcp.tools import google_sync
 
 
@@ -81,6 +83,39 @@ class TestWeight:
             {"weight": [_sample("weight", {"weightGrams": 72000}, day=16, hours=0)]},
         )
         assert db.query_weight(tmp_db, "2026-03-01", "2026-04-01")[0]["date"] == "2026-03-16"
+
+    @pytest.mark.parametrize("order", [(21, 13, 7), (7, 13, 21), (13, 7, 21)])
+    @pytest.mark.parametrize(
+        "data_type,field,value,column",
+        [
+            ("weight", "weight", lambda h: {"weightGrams": h * 1000}, "weight_kg"),
+            ("body-fat", "bodyFat", lambda h: {"percentage": h}, "fat_pct"),
+        ],
+        ids=["weight", "body-fat"],
+    )
+    def test_a_day_keeps_its_first_reading_whatever_order_they_arrive_in(
+        self, tmp_db, sync, order, data_type, field, value, column
+    ):
+        sync(
+            google_sync.sync_weight, {data_type: [_sample(field, value(h), hours=h) for h in order]}
+        )
+        assert db.query_weight(tmp_db, "2026-03-15", "2026-03-15")[0][column] == 7
+
+    def test_a_first_reading_with_no_value_gives_way_to_the_next(self, tmp_db, sync):
+        points = [_sample("weight", {}, hours=7), _sample("weight", {"weightGrams": 8000}, hours=8)]
+        sync(google_sync.sync_weight, {"weight": points})
+        assert db.query_weight(tmp_db, "2026-03-15", "2026-03-15")[0]["weight_kg"] == 8
+
+    def test_of_two_in_one_second_the_one_listed_last_is_kept(self, tmp_db, sync):
+        """Google lists newest first, so the last listed is the earlier."""
+        points = [_sample("weight", {"weightGrams": g}) for g in (9000, 8000)]
+        sync(google_sync.sync_weight, {"weight": points})
+        assert db.query_weight(tmp_db, "2026-03-15", "2026-03-15")[0]["weight_kg"] == 8
+
+    async def test_the_model_is_told_which_reading_a_day_keeps(self):
+        (tool,) = [t for t in await mcp.list_tools() if t.name == "health_get_weight"]
+        said = " ".join(tool.description.split())
+        assert "the day's first weigh-in and first body-fat reading" in said
 
     def test_a_reading_with_no_time_is_skipped(self, tmp_db, sync):
         assert sync(google_sync.sync_weight, {"weight": [{"weight": {"weightGrams": 72000}}]}) == 0

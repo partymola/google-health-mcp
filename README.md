@@ -33,7 +33,7 @@ Designed for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and o
 | `health_get_exercise_route` | One workout's GPS route, as the TCX file Google exports |
 | `health_get_sleep` | Duration, stages, sleep period |
 | `health_get_sleep_sessions` | Each session as Google recorded it: metadata, summary, and every stage segment on request |
-| `health_get_weight` | Weight, body fat %, one row a day |
+| `health_get_weight` | Weight, body fat %, one row a day: the day's first reading of each |
 | `health_get_weight_readings` | Every weigh-in and body-fat reading, as Google recorded each one |
 | `health_get_height` | Height readings |
 | `health_get_spo2` | Nightly blood oxygen saturation |
