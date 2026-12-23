@@ -5,6 +5,7 @@ optional here: api.get and doctor's grading are built on it, so a Google-only
 exception type would reach code that has no branch for it.
 """
 
+import io
 import json
 import math
 import os
@@ -925,6 +926,24 @@ class TestFinishingAConsent:
         code = self._finish(tmp_path, MagicMock(side_effect=api.AccountNotLinked("x")))
         assert code == 1
         assert api.ACCOUNT_NOT_LINKED_MESSAGE in capsys.readouterr().err
+
+    def test_an_api_not_enabled_is_named_instead_of_complete(self, tmp_path, capsys):
+        """Through the real client, so what Google answers is what is recognised."""
+        from google_health_mcp import api
+
+        _write_client(tmp_path)
+        body = {"error": {"details": [{"reason": "SERVICE_DISABLED"}]}}
+        refused = urllib.error.HTTPError(
+            "https://example.invalid", 403, "x", {}, io.BytesIO(json.dumps(body).encode())
+        )
+        with patch("urllib.request.urlopen", side_effect=refused):
+            with pytest.raises(SystemExit) as stop:
+                auth._finish_consent(dict(self._RAW))
+        said = capsys.readouterr()
+        assert stop.value.code == 1
+        assert api.API_NOT_ENABLED_MESSAGE in said.err
+        assert "Setup complete" not in said.out
+        assert (tmp_path / "google_tokens.json").exists()
 
     def test_a_linked_account_finishes_cleanly(self, tmp_path, capsys):
         assert self._finish(tmp_path, MagicMock(return_value={})) == 0

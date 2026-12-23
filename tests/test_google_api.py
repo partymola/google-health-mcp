@@ -10,6 +10,7 @@ import itertools
 import json
 import urllib.error
 from datetime import date
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -259,6 +260,52 @@ class TestFailures:
             with pytest.raises(api.HealthAuthError) as excinfo:
                 api.list_google_data_points("steps", date(2026, 3, 1), date(2026, 3, 2))
         assert "scope" in str(excinfo.value).lower()
+
+    _API_OFF = {
+        "code": 403,
+        "status": "PERMISSION_DENIED",
+        "message": "SECRETMARKER has not been used in project 1 before, insufficient scope",
+        "details": [
+            "not an object",
+            {"@type": "type.googleapis.com/google.rpc.Help"},
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED"},
+        ],
+    }
+
+    def test_an_api_not_enabled_is_answered_with_the_setup_step(self):
+        """Signing in again changes nothing about which APIs the project has enabled."""
+        body = json.dumps({"error": self._API_OFF}).encode()
+        with patch("urllib.request.urlopen", side_effect=_http_error(403, body)):
+            with pytest.raises(api.HealthAPIError) as caught:
+                api.list_google_data_points("steps", date(2026, 3, 1), date(2026, 3, 2))
+        said = str(caught.value)
+        assert "Google Health API is not enabled" in said
+        assert "step 2" in said and "Create the Google Cloud project" in said
+        assert "google-health-mcp auth" not in said
+        assert "SECRETMARKER" not in said
+        # `auth_error` is the status that says to sign in again.
+        assert not isinstance(caught.value, api.HealthAuthError)
+
+    def test_the_setup_step_it_names_is_the_one_that_enables_the_api(self):
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        section = readme.split("### 2. Create the Google Cloud project")[1].split("\n### ")[0]
+        (step,) = [line for line in section.splitlines() if line.startswith("2. ")]
+        assert "Enable **Google Health API**" in step
+        assert "https://console.cloud.google.com/apis/library/health.googleapis.com" in step
+        assert "https://console.cloud.google.com/apis/library/health.googleapis.com" in (
+            api.API_NOT_ENABLED_MESSAGE
+        )
+
+    @pytest.mark.parametrize(
+        "details",
+        [None, "SERVICE_DISABLED", [{"reason": "OTHER"}], ["SERVICE_DISABLED"]],
+        ids=["none", "text", "another-reason", "not-an-object"],
+    )
+    def test_any_other_403_stays_an_auth_error(self, details):
+        body = json.dumps({"error": {"status": "PERMISSION_DENIED", "details": details}}).encode()
+        with patch("urllib.request.urlopen", side_effect=_http_error(403, body)):
+            with pytest.raises(api.HealthAuthError, match="published"):
+                api.list_google_data_points("steps", date(2026, 3, 1), date(2026, 3, 2))
 
     def test_no_part_of_the_error_body_reaches_the_message(self):
         body = json.dumps({"error": {"message": "SECRETMARKER"}}).encode()

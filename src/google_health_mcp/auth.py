@@ -487,9 +487,9 @@ def _finish_consent(raw):
     """Validate and store what the consent returned, then check the account.
 
     The check runs after saving so a wrong-account grant is replaced by
-    running auth again rather than left half-written. Only Google's own
-    "not linked" answer fails it: any other failure of the check says nothing
-    about the account.
+    running auth again rather than left half-written. Only two answers fail
+    it, since no sync can work until each is put right: the account is not
+    linked, or the project has the API off. The second needs no new consent.
     """
     if not isinstance(raw, dict) or not config.is_token(raw.get("access_token")):
         # A truthy non-object gets this far, and would otherwise escape to the
@@ -514,6 +514,9 @@ def _finish_consent(raw):
         api.google_get("users/me/pairedDevices", {})
     except api.AccountNotLinked:
         print(api.ACCOUNT_NOT_LINKED_MESSAGE, file=sys.stderr)
+        sys.exit(1)
+    except api.APINotEnabled:
+        print(api.API_NOT_ENABLED_MESSAGE, file=sys.stderr)
         sys.exit(1)
     except Exception:
         pass

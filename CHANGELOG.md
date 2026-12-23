@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import no longer adds a second copy of a workout on a day that already holds workouts from Google. It skips those and says how many. Copies added by an earlier import stay.
 - A weight or body-fat figure you import over one from Google stays when you later delete the weigh-in in the app.
 - A leading `~` in `GOOGLE_HEALTH_MCP_CONFIG_DIR` or `GOOGLE_HEALTH_MCP_DB_PATH` now means your home directory. An MCP client passes it as typed, so the server looked in a folder called `~` where it was started, and made its cache there. If you set one of these with a `~`, look for that folder: anything in it can be moved to the path you meant.
+- When the Google Health API is not enabled in your Google Cloud project, the error says so and gives the page to enable it on. It used to say to run `google-health-mcp auth`, which cannot fix it. The sync records it as an error rather than an authorisation failure, so `doctor` grades it as a warning.
 
 ### Security
 

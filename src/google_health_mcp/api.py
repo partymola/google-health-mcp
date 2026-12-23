@@ -42,6 +42,13 @@ ACCOUNT_NOT_LINKED_MESSAGE = (
 )
 
 
+API_NOT_ENABLED_MESSAGE = (
+    "The Google Health API is not enabled in your Google Cloud project. Enable it at "
+    "https://console.cloud.google.com/apis/library/health.googleapis.com, which is step 2 of "
+    '"Create the Google Cloud project" in the README, then sync after a few minutes.'
+)
+
+
 class AccountNotLinked(HealthAuthError):
     """The grant belongs to a Google account that is not linked to Google Health.
 
@@ -109,6 +116,10 @@ SERVER_ERROR_WAITS = (1, 2, 4)
 
 class HealthAPIError(GoogleHealthError):
     """General API error."""
+
+
+class APINotEnabled(HealthAPIError):
+    """The Google Health API is not enabled in the person's Cloud project."""
 
 
 class HealthNetworkError(HealthAPIError):
@@ -265,9 +276,10 @@ def _google_filter(spec: GoogleType, start: date, end: date) -> str:
 def _classify_google_api_error(error: urllib.error.HTTPError):
     """Map a refused data request to the cause a user can act on.
 
-    A 403 is either a scope never granted or an app that never left Testing,
-    and the remedies differ. The body is read to tell them apart; nothing
-    from it reaches the message.
+    A 403 is a scope never granted, an app that never left Testing, or a Cloud
+    project without the API enabled, and the remedies differ. The body is read
+    to tell them apart; nothing from it reaches the message. Only the last is
+    not an auth error, since signing in again cannot fix it.
     """
     if error.code == 401:
         # Not a permissions question: the token itself was rejected, so the
@@ -277,6 +289,8 @@ def _classify_google_api_error(error: urllib.error.HTTPError):
     try:
         body = json.loads(error.read().decode())
         detail = (body or {}).get("error") or {}
+        if _has_reason(detail, "SERVICE_DISABLED"):
+            return APINotEnabled(API_NOT_ENABLED_MESSAGE)
         reason = f"{detail.get('status', '')} {detail.get('message', '')}".lower()
     except Exception:
         pass
@@ -302,15 +316,21 @@ def _operation(path: str) -> str:
     return parts[-1]
 
 
+def _has_reason(detail: dict, reason: str) -> bool:
+    """Whether an error object's `details` give Google's `reason` for it."""
+    details = detail.get("details")
+    return isinstance(details, list) and any(
+        isinstance(d, dict) and d.get("reason") == reason for d in details
+    )
+
+
 def _is_account_not_linked(error: urllib.error.HTTPError) -> bool:
     """Whether a 400 carries Google's ACCOUNT_NOT_LINKED reason. Reads, never quotes."""
     try:
-        details = ((json.loads(error.read().decode()) or {}).get("error") or {}).get("details")
+        detail = (json.loads(error.read().decode()) or {}).get("error") or {}
+        return _has_reason(detail, "ACCOUNT_NOT_LINKED")
     except Exception:
         return False
-    return isinstance(details, list) and any(
-        isinstance(d, dict) and d.get("reason") == "ACCOUNT_NOT_LINKED" for d in details
-    )
 
 
 def google_get(path: str, params: dict, body: dict | None = None) -> dict:
