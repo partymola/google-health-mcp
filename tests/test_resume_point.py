@@ -1,0 +1,220 @@
+"""Where the next sync starts, after every way the cache can have been filled.
+
+Google here holds a night for every date, so any date a sync should have
+fetched and did not is a gap. The clock is fixed and moved by the test.
+"""
+
+from datetime import date, timedelta
+
+import pytest
+
+from google_health_mcp import api, db
+from google_health_mcp.tools import google_sync, sync_tools
+
+_NOW = date(2026, 3, 31)
+
+
+def ago(days):
+    return _NOW - timedelta(days=days)
+
+
+class _Cache:
+    """One cache file, the clock, and every way of filling it."""
+
+    def __init__(self, monkeypatch):
+        self.now = _NOW
+        self.windows = []
+        self.failure = None
+        cache = self
+
+        class Clock(date):
+            @classmethod
+            def today(cls):
+                return cache.now
+
+        monkeypatch.setattr(sync_tools, "date", Clock)
+        monkeypatch.setitem(sync_tools.GOOGLE_SYNC_HANDLERS, "sleep", self._fetch)
+
+    def _fetch(self, conn, start, end):
+        if self.failure is not None:
+            raise self.failure
+        self.windows.append((start, end))
+        nights = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+        for night in nights:
+            db.save_sleep(conn, _night(night, google_sync.PROVIDER))
+        conn.commit()
+        return len(nights)
+
+    def sync(self, **kwargs):
+        return sync_tools.run_sync(["sleep"], **kwargs)["sleep"]["status"]
+
+    def window(self, start, end):
+        return self.sync(since=start.isoformat(), until=end.isoformat())
+
+    def live(self, start, end):
+        sync_tools.refresh_before_query("sleep", start, end, live=True)
+
+    def query(self):
+        sync_tools.refresh_before_query("sleep", self.now, self.now, live=False)
+
+    def import_nights(self, first, last):
+        conn = db.get_db()
+        for n in range((last - first).days + 1):
+            db.save_sleep(conn, _night(first + timedelta(days=n), None))
+        conn.commit()
+        db.log_sync(conn, "sleep", "import", 1)
+        conn.close()
+
+    def log(self, status="ok", reached=None):
+        conn = db.get_db()
+        db.log_sync(conn, "sleep", status, last_date_attempted=reached and reached.isoformat())
+        conn.close()
+
+    def cursor(self):
+        conn = db.get_db()
+        try:
+            return db.get_last_attempted_date(conn, "sleep")
+        finally:
+            conn.close()
+
+    def missing(self, first, last):
+        conn = db.get_db()
+        try:
+            held = {
+                row["date"] for row in db.query_sleep(conn, first.isoformat(), last.isoformat())
+            }
+        finally:
+            conn.close()
+        wanted = {(first + timedelta(days=n)).isoformat() for n in range((last - first).days + 1)}
+        return sorted(wanted - held)
+
+
+def _night(day, provider):
+    row = {"date": day.isoformat(), "total_minutes": 1}
+    return row if provider is None else {**row, "provider": provider}
+
+
+@pytest.fixture
+def cache(monkeypatch):
+    return _Cache(monkeypatch)
+
+
+class TestAnExplicitWindowLeavesNoGap:
+    def _after_a_break(self, cache):
+        cache.now = ago(40)
+        cache.sync()
+        cache.now = _NOW
+
+    def test_a_live_query_after_a_break(self, cache):
+        self._after_a_break(cache)
+        cache.live(ago(2), _NOW)
+        cache.now = _NOW + timedelta(days=1)
+        assert cache.sync() == "ok"
+        assert cache.missing(ago(40), cache.now) == []
+
+    def test_a_rebuild_applied_after_a_break(self, cache):
+        self._after_a_break(cache)
+        report = sync_tools.rebuild(["sleep"], ago(2).isoformat(), apply=True)
+        assert report["types"]["sleep"]["status"] == "ok"
+        cache.now = _NOW + timedelta(days=1)
+        assert cache.sync() == "ok"
+        assert cache.missing(ago(40), cache.now) == []
+
+    def test_a_timer_passing_since_after_an_outage(self, cache):
+        """Each run covers a week, so none of them reaches the outage's first days."""
+        cache.now = ago(20)
+        cache.sync()
+        for n in range(3, -1, -1):
+            cache.now = ago(n)
+            cache.sync(since=ago(n + 7).isoformat())
+        assert cache.cursor() == ago(20).isoformat()
+        cache.sync()
+        assert cache.missing(ago(20), _NOW) == []
+
+    def test_a_window_reaching_back_to_the_resume_point_moves_the_cursor(self, cache):
+        cache.log(reached=ago(10))
+        cache.window(ago(13), ago(1))
+        assert cache.cursor() == ago(1).isoformat()
+
+    @pytest.mark.parametrize("since,cursor", [(29, _NOW.isoformat()), (28, None)])
+    def test_a_first_rebuild_is_held_to_a_first_syncs_thirty_days(self, cache, since, cursor):
+        """Counting the day before `since`, which a rebuild fetches too."""
+        sync_tools.rebuild(["sleep"], ago(since).isoformat(), apply=True)
+        assert cache.cursor() == cursor
+
+    @pytest.mark.parametrize("back,moves", [(3, False), (4, True)])
+    def test_a_daily_window_has_to_reach_four_days_back_to_move_the_cursor(
+        self, cache, back, moves
+    ):
+        """The last sync reached yesterday, and the next one starts three days before that."""
+        cache.sync()
+        cache.now += timedelta(days=1)
+        cache.sync(since=(cache.now - timedelta(days=back)).isoformat())
+        assert (cache.cursor() == cache.now.isoformat()) == moves
+        assert cache.missing(_NOW, cache.now) == []
+
+    def test_a_window_starting_a_day_after_the_resume_point_does_not(self, cache):
+        cache.log(reached=ago(10))
+        cache.window(ago(12), ago(1))
+        assert cache.cursor() == ago(10).isoformat()
+
+    @pytest.mark.parametrize("end,cursor", [(30, ago(30).isoformat()), (31, None)])
+    def test_a_window_has_to_reach_the_resume_point(self, cache, end, cursor):
+        cache.window(ago(40), ago(end))
+        assert cache.cursor() == cursor
+
+
+class TestAnEmptyCache:
+    def test_a_live_query_leaves_the_first_fetch_to_the_next_sync(self, cache):
+        cache.live(ago(6), _NOW)
+        assert cache.sync() == "ok"
+        assert cache.missing(ago(30), _NOW) == []
+
+    def test_a_live_query_leaves_a_longer_first_fetch_too(self, cache):
+        cache.live(ago(6), _NOW)
+        assert cache.sync(days=90) == "ok"
+        assert cache.missing(ago(90), _NOW) == []
+
+
+class TestAnImportedHistory:
+    def test_a_live_query_leaves_the_days_since_the_import(self, cache):
+        cache.import_nights(ago(180), ago(170))
+        cache.live(ago(6), _NOW)
+        assert cache.sync() == "ok"
+        assert cache.missing(ago(180), _NOW) == []
+
+    def test_a_failed_first_sync_leaves_the_days_since_the_import(self, cache):
+        cache.import_nights(ago(180), ago(170))
+        cache.failure = api.HealthAuthError("refused")
+        assert cache.sync() == "auth_error"
+        cache.failure = None
+        assert cache.sync() == "ok"
+        assert cache.missing(ago(180), _NOW) == []
+
+    def test_a_recent_import_does_not_shorten_the_first_fetch(self, cache):
+        cache.import_nights(ago(10), ago(1))
+        cache.sync()
+        assert cache.windows == [(ago(30), _NOW)]
+
+    @pytest.mark.parametrize("kwargs", [{}, {"since": ago(30).isoformat()}], ids=["next", "since"])
+    def test_a_newest_date_that_is_not_one_counts_as_none(self, cache, kwargs):
+        conn = db.get_db()
+        db.save_sleep(conn, {"date": "2026-3-1st", "total_minutes": 1})
+        conn.commit()
+        conn.close()
+        assert cache.sync(**kwargs) == "ok"
+        assert cache.windows == [(ago(30), _NOW)]
+
+    def test_an_import_newer_than_the_cursor_does_not_move_it(self, cache):
+        cache.log(reached=ago(20))
+        cache.import_nights(ago(5), ago(1))
+        cache.sync()
+        assert cache.windows == [(ago(23), _NOW)]
+
+
+def test_a_cursor_in_the_future_does_not_hide_the_real_one(cache):
+    """What a sync run under a wrong clock leaves behind, and an outage after it."""
+    cache.log(reached=ago(20))
+    cache.log(reached=_NOW + timedelta(days=60))
+    cache.sync()
+    assert cache.windows == [(ago(23), _NOW)]

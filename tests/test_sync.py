@@ -125,12 +125,13 @@ class TestRunSyncUntil:
         real_get_db = db.get_db
         real_get_db(db_path).close()  # create schema
         monkeypatch.setattr(db, "get_db", lambda *a, **k: real_get_db(db_path))
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        # As far back as a first sync goes, so the window moves the cursor.
+        first = (date.today() - timedelta(days=30)).isoformat()
         future = (date.today() + timedelta(days=30)).isoformat()
 
         result = run_sync(
             ["core_temperature"],
-            since=yesterday,
+            since=first,
             until=future,
             handlers={"core_temperature": recording_handler()},
         )

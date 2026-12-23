@@ -6,7 +6,7 @@ import sqlite3
 import zlib
 from collections.abc import Sequence
 from contextlib import closing, suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -915,18 +915,22 @@ def get_last_synced_date(conn: sqlite3.Connection, data_type: str) -> str | None
     return row["d"] if row else None
 
 
-def get_last_attempted_date(conn: sqlite3.Connection, data_type: str) -> str | None:
-    """Return the most recent end-date a successful sync attempted to reach.
+def get_last_attempted_date(
+    conn: sqlite3.Connection, data_type: str, today: date = date.max
+) -> str | None:
+    """Return the resume cursor: the latest date syncs have reached without a gap.
 
     Distinct from `get_last_synced_date`, which only sees days that produced
     a row. For sparse-data types (e.g. food_log, skin_temperature) where
     many days legitimately produce no data, the attempted-date is what we
     really want to advance forward on the next sync, otherwise we'd re-query
-    every empty day forever.
+    every empty day forever. A date after `today` was logged under a wrong
+    clock or further east, and is ignored rather than hide the real one.
     """
     row = conn.execute(
-        "SELECT MAX(last_date_attempted) AS d FROM sync_log WHERE data_type = ? AND status = 'ok'",
-        (data_type,),
+        "SELECT MAX(last_date_attempted) AS d FROM sync_log "
+        "WHERE data_type = ? AND status = 'ok' AND last_date_attempted <= ?",
+        (data_type, today.isoformat()),
     ).fetchone()
     return row["d"] if row and row["d"] else None
 

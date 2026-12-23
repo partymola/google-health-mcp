@@ -343,6 +343,8 @@ Expected file names: `heart_rate.json`, `activity.json`, `exercises.json`, `slee
 
 You can import before or after syncing. An import writes only the fields your files have a value for, so on a day Google also covers, what the files lack stays as it was. A workout on a day that already holds workouts from Google is skipped, because the two sources share no id that would show two entries to be one workout. One an earlier import stored is updated instead. A workout without a date written `YYYY-MM-DD` is skipped too. The import says how many it skipped.
 
+If you import before a type has ever synced, its first sync covers at least the last 30 days by default. Where Google has a daily figure for one of those days, it replaces the one you imported. To put yours back, import the files again after that sync. Later syncs replace only the last few days.
+
 ## Contributing
 
 See [CONTRIBUTING.md](https://github.com/partymola/google-health-mcp/blob/main/CONTRIBUTING.md) for development setup, the test workflow, and the pre-commit hook. Changes are tracked in [CHANGELOG.md](https://github.com/partymola/google-health-mcp/blob/main/CHANGELOG.md).

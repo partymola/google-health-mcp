@@ -50,6 +50,8 @@ def run_sync(
         since: optional "YYYY-MM-DD". When set, every type is backfilled from
             this date, overriding the incremental resume-from-last-sync cursor
             (and `days`). Use to pull history older than what is already cached.
+            The cursor moves only if the window holds the date an ordinary
+            sync would have started from.
         until: optional "YYYY-MM-DD" inclusive end date; requires `since`.
             Together they re-fetch and upsert exactly the [since, until]
             window - use to repair a hole in the middle of the cache without
@@ -115,40 +117,9 @@ def _run_sync_types(
     missing = set(config.missing_scopes(auth.granted_scopes()) or ())
     for dtype in data_types:
         try:
-            if since_date is not None:
-                # Explicit backfill: ignore the incremental cursor entirely.
-                start_date = since_date
-            else:
-                # Use the later of (most-recent row in table) and (most-recent
-                # successful sync's end-date). The second matters for sparse
-                # types like food_log: if the user stops logging, the data
-                # table's MAX(date) freezes and we'd otherwise re-query every
-                # day from then on, burning quota on confirmed-empty days.
-                candidates = [
-                    d
-                    for d in (
-                        db.get_last_synced_date(conn, dtype),
-                        db.get_last_attempted_date(conn, dtype),
-                    )
-                    if d
-                ]
-                if candidates:
-                    # Behind the cursor, not at it. Google publishes a day's
-                    # `daily-*` summary after the day has ended, so a run early
-                    # on the next day can still find nothing for yesterday,
-                    # and records that it attempted through today. Resuming
-                    # from that cursor would never ask for yesterday again,
-                    # leaving a permanent one-day hole behind a sync_log full
-                    # of `ok`.
-                    # Never subtract past date.min: a cursor within the
-                    # overlap of it - which only a corrupt sync_log produces -
-                    # would raise OverflowError instead of syncing.
-                    cursor = date.fromisoformat(max(candidates))
-                    start_date = cursor - timedelta(
-                        days=min(INCREMENTAL_OVERLAP_DAYS, (cursor - date.min).days)
-                    )
-                else:
-                    start_date = today - timedelta(days=days)
+            # Before the handler, whose own rows would move it.
+            anchor, resume = _resume_point(conn, dtype, today, days)
+            start_date = since_date if since_date is not None else resume
             end_date = until_date if until_date is not None else today
 
             handler = handlers.get(dtype)
@@ -182,7 +153,8 @@ def _run_sync_types(
                 continue
             count = handler(conn, start_date, end_date)
 
-            db.log_sync(conn, dtype, "ok", count, last_date_attempted=end_date.isoformat())
+            cursor = end_date if start_date <= resume <= end_date else anchor
+            db.log_sync(conn, dtype, "ok", count, last_date_attempted=cursor and cursor.isoformat())
             results[dtype] = {
                 "status": "ok",
                 "records": count,
@@ -223,6 +195,29 @@ def _run_sync_types(
     if compact and not config.OFFLINE_MODE:
         _compact(conn)
     return results
+
+
+def _resume_point(conn, dtype, today, days) -> tuple[date | None, date]:
+    """The cursor a type stands at, or None, and the date its next sync starts from.
+
+    With no cursor logged, stored rows say little about what was fetched: an
+    import or a sync of one window may have written them. So the start is the
+    earlier of the overlap before the newest row and a first sync's `days`.
+    """
+    overlap = timedelta(days=INCREMENTAL_OVERLAP_DAYS)
+    attempted = db.get_last_attempted_date(conn, dtype, today)
+    if attempted:
+        anchor = date.fromisoformat(attempted)
+    else:
+        first = today - timedelta(days=days)
+        try:
+            newest = date.fromisoformat(db.get_last_synced_date(conn, dtype) or "")
+        except ValueError:
+            # No rows, or a date an import stored that is not one.
+            return None, first
+        anchor = min(newest, first + overlap)
+    # Never past date.min, which would raise OverflowError on a corrupt cursor.
+    return anchor, max(anchor, date.min + overlap) - overlap
 
 
 def _compact(conn) -> None:
@@ -572,8 +567,8 @@ async def health_sync(
     Fetches data from the Google Health API and stores it in SQLite for fast
     offline queries. Run this before using other health_get_* tools.
 
-    Syncs incrementally: only fetches data newer than the most recent
-    entry in each table. First sync fetches the specified number of days.
+    Syncs incrementally: each type resumes a few days before the date its
+    syncs have reached. First sync fetches the specified number of days.
 
     Args:
         data_types: What to sync. Options: "all", "heart_rate",
