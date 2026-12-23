@@ -278,6 +278,22 @@ class TestTheTool:
         (call,) = calls
         assert call.args[1] == date(2026, 3, 31) - timedelta(days=days)
 
+    async def test_a_food_entry_carries_the_short_id_the_delete_tool_takes(self, tmp_db):
+        """The full name carries the account's user id; only its last segment is handed out."""
+        food = _entry("nutritionLog", _FOOD, "2026-03-15T12:00:00Z", 15)
+        food["name"] = "users/4242/dataTypes/nutrition-log/dataPoints/food-77"
+        water = _entry("hydrationLog", _WATER, "2026-03-15T13:00:00Z", 15)
+        water["name"] = "users/4242/dataTypes/hydration-log/dataPoints/drink-5"
+        _sync(tmp_db, google_sync.sync_food_entries, "nutrition-log", [food])
+        _sync(tmp_db, google_sync.sync_water_entries, "hydration-log", [water])
+        body, _ = await _call(
+            _path(tmp_db), start_date="2026-03-15", end_date="2026-03-15", include_entries=True
+        )
+        assert [e["entry_id"] for e in body["food_entries"]] == ["food-77"]
+        # The delete tool cannot take a drink, so a drink gets no id.
+        assert "entry_id" not in body["water_entries"][0]
+        assert "4242" not in json.dumps(body)
+
     async def test_each_entry_comes_back_as_sent_with_its_date_times_and_source(self, tmp_db):
         _store_both(tmp_db)
         body, _ = await _call(
@@ -291,6 +307,8 @@ class TestTheTool:
                 "end_time": "2026-03-15T12:00:30Z",
                 "start_utc_offset": "0s",
                 "data_source": _SOURCE,
+                # The fixture's name is not a nutrition-log name, so no id.
+                "entry_id": None,
             }
         ]
         assert body["water_entries"] == [

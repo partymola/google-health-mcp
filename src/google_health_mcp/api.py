@@ -505,6 +505,15 @@ def _strip_data_point_id(name, expected_type: str) -> str | None:
     return match.group("id")
 
 
+def entry_id_from_name(name, data_type: str) -> str | None:
+    """The short id a delete accepts, from a point's full resource name.
+
+    None for anything that is not a well-formed name of `data_type`. The full
+    name carries the account's user id, so read tools hand out this instead.
+    """
+    return _strip_data_point_id(name, data_type)
+
+
 def _clean_number(value) -> int | float | None:
     """Round protobuf float32 noise while keeping milligram precision."""
     if not config.is_number(value):

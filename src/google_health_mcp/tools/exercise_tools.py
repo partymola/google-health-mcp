@@ -4,7 +4,7 @@ from datetime import date
 
 import anyio
 
-from .. import db
+from .. import api, db
 from ..errors import UnknownExerciseType
 from ..helpers import empty_answer, format_response, parse_date, require_auth
 from ..mcp_instance import mcp
@@ -51,6 +51,9 @@ async def health_get_exercises(
     start and end times with their UTC offsets, active_seconds, notes, Google's
     metrics_summary whole (pace, speed, elevation, heart-rate zone durations,
     mobility), exercise_metadata (hasGps, pool length) and data_source.
+    entry_id is the short id health_delete_logged_entry accepts (null for an
+    imported workout); log_id is the full resource name that
+    health_get_exercise_route takes.
     Note: HR data from cycling may be unreliable (optical sensor vs handlebar grip).
     """
     start, end = parse_date(start_date, end_date, default_days=30)
@@ -80,6 +83,7 @@ async def health_get_exercises(
         return empty_answer("No exercise entries found for this period.", live)
 
     for entry in entries:
+        entry["entry_id"] = api.entry_id_from_name(entry.get("log_id"), "exercise")
         entry["detail_counts"] = {
             key: len(entry[key]) if isinstance(entry.get(key), list) else None
             for key in _DETAIL_ARRAYS
