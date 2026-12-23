@@ -408,10 +408,11 @@ def _rollup_values(
     could not be read, which is still a day Google answers for.
 
     Three states, not two. No point for a day means the day is unknown and it
-    is absent from the map. A point present whose value field is omitted means
-    a measured zero - but only for the quantities where zero is a real reading;
+    is absent from the map. A point present whose payload is empty means a
+    measured zero - but only for the quantities where zero is a real reading;
     for anything else it is still absence, because a heart rate of nothing is
-    not a heart rate of zero.
+    not a heart rate of zero. A payload holding something this cannot read is
+    absence for every type.
 
     Google documents the omitted field for `list`, and says a rollup reports a
     true zero as an explicit 0 instead - so the last branch covers a shape the
@@ -428,7 +429,7 @@ def _rollup_values(
         extracted = extract(payload) if isinstance(payload, dict) else None
         if extracted is not None:
             values[day] = extracted
-        elif data_type in _TRUE_ZERO_TYPES and isinstance(payload, dict):
+        elif data_type in _TRUE_ZERO_TYPES and payload == {}:
             values[day] = 0
         elif seen is not None:
             seen.add(day)

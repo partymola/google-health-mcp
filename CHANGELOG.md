@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `health_get_ecg` tells the model to divide a waveform sample by `scaling_factor` to get millivolts, as Google defines it. It said to multiply, which gave voltages far too large. The stored readings are unchanged.
+- A day's steps, distance, floors or calories that arrive in a form the sync cannot read are left out, and the value already stored stays. They were stored as 0. A day Google reports as empty is still 0.
 
 ## 1.13.1 - 2026-12-22
 

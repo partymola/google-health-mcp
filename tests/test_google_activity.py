@@ -161,6 +161,36 @@ class TestTheThreeStatesOfARollup:
         sync_activity(rollups={"steps": [_rollup_day("steps", {})]})
         assert db.query_activity(tmp_db, "2026-03-15", "2026-03-15")[0]["steps"] == 0
 
+    @pytest.mark.parametrize(
+        "data_type,field,payload,column",
+        [
+            ("steps", "steps", {"countSum": "8000.0"}, "steps"),
+            ("steps", "steps", {"countSum": None}, "steps"),
+            ("steps", "steps", {"stepSum": "8000"}, "steps"),
+            ("distance", "distance", {"metersSum": "6500"}, "distance_km"),
+            ("floors", "floors", {"countSum": True}, "floors"),
+            ("total-calories", "totalCalories", {"kcalSum": {}}, "calories_out"),
+        ],
+        ids=["wrong-text", "null", "renamed", "distance", "floors", "calories"],
+    )
+    def test_a_value_it_cannot_read_leaves_the_stored_one(
+        self, tmp_db, sync_activity, data_type, field, payload, column
+    ):
+        """A payload holding something is not a true zero, which arrives empty."""
+        db.save_activity(tmp_db, {"date": "2026-03-15", column: 7})
+        tmp_db.commit()
+        sync_activity(rollups={data_type: [_rollup_day(field, payload)]})
+        assert db.query_activity(tmp_db, "2026-03-15", "2026-03-15")[0][column] == 7
+
+    def test_a_point_with_no_payload_is_a_day_with_no_data(self, tmp_db, sync_activity):
+        """Google documents a rollup point carrying only its times as "no data"."""
+        db.save_activity(tmp_db, {"date": "2026-03-15", "steps": 7})
+        tmp_db.commit()
+        point = _rollup_day("steps", {})
+        del point["steps"]
+        sync_activity(rollups={"steps": [point]})
+        assert db.query_activity(tmp_db, "2026-03-15", "2026-03-15")[0]["steps"] == 7
+
     def test_a_stored_value_is_corrected_to_zero_rather_than_left(self, tmp_db, sync_activity):
         db.save_activity(tmp_db, {"date": "2026-03-15", "steps": 8000})
         tmp_db.commit()

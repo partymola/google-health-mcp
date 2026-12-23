@@ -341,9 +341,10 @@ class TestTheLimits:
         [
             ("hydration-log", {"hydrationLog": _WATER}),
             ("hydration-log", _rollup("hydrationLog", {"amountConsumed": {}}, 12)),
+            ("hydration-log", _rollup("hydrationLog", {}, 12)),
             ("nutrition-log", {"nutritionLog": {"energy": {"kcalSum": 300}}}),
         ],
-        ids=["water-undated", "water-no-value", "food-undated"],
+        ids=["water-undated", "water-no-value", "water-empty", "food-undated"],
     )
     def test_a_totals_answer_it_cannot_read_withdraws_nothing(self, tmp_db, source, unreadable):
         _run(

@@ -345,10 +345,6 @@ def dated_but_empty(field: str) -> dict:
     point-level `name`. Carrying all of them means each handler reaches its
     write rather than skipping the point for want of an identity, which is
     what makes a negative assertion about what gets written mean anything.
-
-    Unlike Google in one way worth knowing when reading a green result: a real
-    rollup of a true-zero type carries an explicit 0, so `sync_activity` fills
-    a row here rather than writing nothing.
     """
     return {
         "name": f"point/{field}",
