@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from google_health_mcp import db
+from google_health_mcp import api, db
 from google_health_mcp.tools import google_sync
 
 _DAY = date(2026, 3, 15)
@@ -45,6 +45,17 @@ def test_every_handler_asks_for_the_day_it_is_given(tmp_db):
         assert asked, f"{name} asked for nothing"
         for data_type, start, end in asked:
             assert start <= _DAY < end, f"{name} asked {data_type} for [{start}, {end})"
+
+
+def test_a_type_google_filters_on_utc_is_asked_for_from_a_day_earlier(tmp_db):
+    """Rows are dated by the local day, which starts on the UTC day before, east of UTC."""
+    asked = [
+        (data_type, start)
+        for handler in google_sync.GOOGLE_SYNC_HANDLERS.values()
+        for data_type, start, _end in _windows(tmp_db, handler, _DAY)
+        if api.GOOGLE_TYPES[data_type].literal == "timestamp"
+    ]
+    assert asked == [("electrocardiogram", date(2026, 3, 14))]
 
 
 def test_the_handlers_storing_a_day_at_a_time_are_the_day_list_tables(tmp_db):

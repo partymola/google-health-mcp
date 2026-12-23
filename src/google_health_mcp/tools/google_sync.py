@@ -1141,9 +1141,13 @@ def sync_ecg(conn, start, end) -> int:
     a start time, so a reading's length is samples over frequency and nothing
     downstream should have to know that. Without a frequency there is no
     duration, and dividing by an absent rate would invent one.
+
+    Google filters readings by their UTC start and they are dated here by the
+    local day, which east of UTC begins on the UTC day before, so the request
+    starts a day early.
     """
     count = 0
-    for point in api.list_google_data_points("electrocardiogram", *_window(start, end)):
+    for point in api.list_google_data_points("electrocardiogram", *_with_margin(start, end)):
         reading = point.get("electrocardiogram")
         identifier = point.get("name")
         if not isinstance(reading, dict) or not identifier:

@@ -113,6 +113,20 @@ class TestTheReading:
         sync(google_sync.sync_ecg, [_ecg(start="2026-03-15T23:30:00Z", offset="3600s")])
         assert db.query_ecg(tmp_db, "2026-03-01", "2026-04-01")[0]["date"] == "2026-03-16"
 
+    def test_a_morning_reading_east_of_utc_is_found_on_its_own_day(self, tmp_db):
+        """Taken at 08:00 on the 15th at +10:00, so it started on the 14th in UTC."""
+        reading = _ecg(start="2026-03-14T22:00:00Z", offset="36000s")
+
+        def filtered_on_the_utc_start(data_type, start, end):
+            return [reading] if start <= date(2026, 3, 14) else []
+
+        with patch.object(
+            google_sync.api, "list_google_data_points", side_effect=filtered_on_the_utc_start
+        ):
+            google_sync.sync_ecg(tmp_db, date(2026, 3, 15), date(2026, 3, 15))
+        (row,) = db.query_ecg(tmp_db, "2026-03-15", "2026-03-15")
+        assert row["classification"] == "NORMAL_SINUS_RHYTHM"
+
 
 class TestIrregularRhythm:
     def test_an_alert_is_stored(self, tmp_db, sync):
