@@ -1339,24 +1339,28 @@ def sync_account(conn, start, end) -> int:
     fails; unlike a route, these are three fixed records, and one that keeps
     failing is worth seeing. No answer, a token refresh answered 200 with no
     token, or a rate limit stops at once, since the next record is likely to
-    fare the same.
+    fare the same, and is raised once the records before it are stored. Every
+    record is fetched before any is saved, so no request
+    waits on the network inside a write transaction.
     """
     missing = set(config.missing_scopes(auth.granted_scopes()) or ())
     fetched_at = datetime.now(timezone.utc).isoformat()
     refused = None
-    count = 0
+    fetched = {}
     for resource, scope, fetch in _ACCOUNT_RECORDS:
         if scope in missing or scope not in config.GOOGLE_SCOPE_READERS:
             continue
         try:
             body = fetch()
-        except (api.HealthNetworkError, api.HealthRateLimitError):
-            raise
+        except (api.HealthNetworkError, api.HealthRateLimitError) as e:
+            refused = e
+            break
         except (api.HealthAuthError, api.HealthAPIError) as e:
             refused = refused or e
             continue
-        if not isinstance(body, dict) or not body:
-            continue
+        if isinstance(body, dict) and body:
+            fetched[resource] = body
+    for resource, body in fetched.items():
         db.save_account(
             conn,
             {
@@ -1366,11 +1370,10 @@ def sync_account(conn, start, end) -> int:
                 "provider": PROVIDER,
             },
         )
-        count += 1
     conn.commit()
     if refused is not None:
         raise refused
-    return count
+    return len(fetched)
 
 
 #: Height is logged rarely and long ago, so every sync reads its whole history

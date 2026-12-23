@@ -136,6 +136,61 @@ class TestTheAccountRecords:
             )
         assert fetched == ["profile"]
 
+    @pytest.mark.parametrize(
+        "error",
+        [api.HealthNetworkError("no answer"), api.HealthRateLimitError(60)],
+        ids=["no-answer", "rate-limited"],
+    )
+    def test_a_sync_stopped_part_way_keeps_what_it_has(self, tmp_db, error):
+        fetched = []
+
+        def fails():
+            raise error
+
+        with pytest.raises(type(error)):
+            _run(
+                google_sync.sync_account,
+                tmp_db,
+                get_profile=lambda: _PROFILE,
+                get_settings=fails,
+                get_irn_profile=lambda: fetched.append("irn") or _IRN,
+            )
+        assert set(db_mod.query_account(tmp_db)) == {"profile"}
+        assert fetched == []
+
+    def test_what_stopped_the_sync_is_raised_over_an_earlier_refusal(self, tmp_db):
+        def raising(error):
+            def fetch():
+                raise error
+
+            return fetch
+
+        with pytest.raises(api.HealthRateLimitError):
+            _run(
+                google_sync.sync_account,
+                tmp_db,
+                get_profile=raising(api.HealthAuthError("refused")),
+                get_settings=raising(api.HealthRateLimitError(60)),
+                get_irn_profile=lambda: _IRN,
+            )
+
+    def test_another_connection_can_write_during_a_fetch(self, tmp_db):
+        def fetching(body):
+            def fetch():
+                _write_from_another_connection(tmp_db)
+                return body
+
+            return fetch
+
+        count = _run(
+            google_sync.sync_account,
+            tmp_db,
+            get_profile=fetching(_PROFILE),
+            get_settings=fetching(_SETTINGS),
+            get_irn_profile=fetching(_IRN),
+        )
+        assert count == 3
+
     def test_a_record_whose_scope_is_trimmed_is_not_fetched(self, tmp_db, monkeypatch):
         trimmed = {k: v for k, v in config.GOOGLE_SCOPE_READERS.items() if k != "profile"}
         monkeypatch.setattr(config, "GOOGLE_SCOPE_READERS", trimmed)

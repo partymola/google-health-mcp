@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `live=True` query, a `sync --since` or an applied rebuild no longer makes the next sync skip days that nobody fetched. If you had not synced for a while, the days between your last sync and that window were left out for good, with no error. On a new cache it also stopped the first sync from fetching its 30 days. This release does not find a gap an earlier one left: if a stretch of days is missing, run `google-health-mcp sync --since <date>` with the first missing date.
 - A `live=True` query or a `sync --since` over old dates no longer counts as that day's sync. The next ordinary query still fetches the latest data.
 - When Google's rate limit cuts a sync of workout routes short, later syncs fetch the rest. The newest routes were saved first, and the older ones could be left out for good.
-- A sync fetching workout routes no longer stops another sync from saving with "database is locked".
+- A sync fetching workout routes, or your profile and settings, no longer stops another sync from saving with "database is locked".
 
 ### Security
 
