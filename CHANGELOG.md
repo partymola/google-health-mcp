@@ -7,27 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Fixed
+This release makes syncs, imports and rebuilds more careful with your history. Setup mistakes also get clearer messages. Most of it covers situations you may never have met. The end of these notes has three things to check after upgrading.
 
-- `health_get_ecg` tells the model to divide a waveform sample by `scaling_factor` to get millivolts, as Google defines it. It said to multiply, which gave voltages far too large. The stored readings are unchanged.
-- A day's steps, distance, floors or calories that arrive in a form the sync cannot read are left out, and the value already stored stays. They were stored as 0. A day Google reports as empty is still 0.
-- A rebuild no longer removes days Google still lists but sends in a form it cannot read. When an answer holds anything like that, the rebuild removes nothing for that type and says so in the report's `note`.
-- East of UTC, `health_get_ecg` with `live=True` finds an ECG taken early on the first day asked for. Google files such a reading under the day before, so it was missed.
-- On a day with several weigh-ins or body-fat readings, `health_get_weight` always gives the first of the day, and its description now says so. It gave whichever Google listed last, which is the day's first when Google lists the newest first, as it documents. Every reading is still in `health_get_weight_readings`.
-- `google-health-mcp import` after a sync no longer clears figures from Google that your files do not carry. A field that is missing or null in a file now leaves the stored value alone.
-- An import no longer adds a second copy of a workout on a day that already holds workouts from Google. It skips those and says how many. Copies added by an earlier import stay.
-- A weight or body-fat figure you import over one from Google stays when you later delete the weigh-in in the app.
-- A leading `~` in `GOOGLE_HEALTH_MCP_CONFIG_DIR` or `GOOGLE_HEALTH_MCP_DB_PATH` now means your home directory. An MCP client passes it as typed, so the server looked in a folder called `~` where it was started, and made its cache there. If you set one of these with a `~`, look for that folder: anything in it can be moved to the path you meant.
-- When the Google Health API is not enabled in your Google Cloud project, the error says so and gives the page to enable it on. It used to say to run `google-health-mcp auth`, which cannot fix it. The sync records it as an error rather than an authorisation failure, so `doctor` grades it as a warning.
-- Asking for live data of a type your authorisation does not cover names the missing permission and the command that grants it. It said only "failed: skipped".
-- A `live=True` query, a `sync --since` or an applied rebuild no longer makes the next sync skip days that nobody fetched. If you had not synced for a while, the days between your last sync and that window were left out for good, with no error. On a new cache it also stopped the first sync from fetching its 30 days. This release does not find a gap an earlier one left: if a stretch of days is missing, run `google-health-mcp sync --since <date>` with the first missing date.
-- A `live=True` query or a `sync --since` over old dates no longer counts as that day's sync. The next ordinary query still fetches the latest data.
-- When Google's rate limit cuts a sync of workout routes short, later syncs fetch the rest. The newest routes were saved first, and the older ones could be left out for good.
-- A sync fetching workout routes, or your profile and settings, no longer stops another sync from saving with "database is locked".
+### When you ask about your data
 
-### Security
+- A more complete history:
+  - After you ask for `live=True` data, the next sync still starts from where the last one stopped. The days in between are fetched too. The same goes for `sync --since` and an applied rebuild.
+  - On a new cache, a `live=True` question leaves the first 30 days to be fetched as usual.
+  - Asking about old dates with `live=True` leaves that day's ordinary sync still to run. Your next question brings in the latest data.
+- Better ECG answers:
+  - The model is now told to divide each waveform sample by `scaling_factor` to get millivolts. It was told to multiply, so any voltage it gave you before was too large. The stored readings are unchanged.
+  - East of UTC, `live=True` also finds an ECG taken early on the first day you ask for.
+- A steadier daily weight:
+  - On a day with several weigh-ins or body-fat readings, `health_get_weight` gives the first of each. Every reading is still in `health_get_weight_readings`.
 
-- On Linux and macOS a new cache file is created readable by your account alone, and so is its folder when the server creates it. Other accounts on the same computer could usually read it. A cache you already have keeps its permissions: run `chmod 600 ~/.local/share/google-health-mcp/google_health.db`, or the path you set, to restrict it. If another account is meant to read a new cache, give it access yourself.
+### When a sync runs
+
+- Workout routes that catch up:
+  - When Google's rate limit stops a sync of routes, the next syncs carry on with the rest.
+- Two syncs side by side:
+  - One sync can save while another is fetching workout routes, or your profile and settings.
+- Safer daily totals:
+  - When Google sends steps, distance, floors or calories in a form the sync cannot read, the stored figure stays.
+
+### When you import your own files
+
+- Fewer figures lost:
+  - An import after a sync fills in what your files hold. A field a file lacks, or holds as null, leaves the stored value alone.
+- Fewer duplicate workouts:
+  - A workout on a day that already holds workouts from Google is skipped. Copies an earlier import added stay.
+  - Importing a workout again updates the copy an earlier import stored.
+  - A workout without a date written `YYYY-MM-DD` is skipped. The import says how many it skipped, and why.
+- A fuller first sync:
+  - If you import before you have ever synced, the first sync covers at least the last 30 days by default. That holds even if your files reach yesterday. Google's daily figures replace the imported ones for those days. To put yours back, import the files again after that sync. Later syncs replace only the last few days.
+- Your weight stays yours:
+  - A weight or body-fat figure you import over one from Google stays after you delete the weigh-in in the app. A later sync that still finds a reading for that day replaces it.
+
+### When you rebuild
+
+- More careful removals:
+  - For what your device records, a rebuild removes nothing of a type when it cannot read part of Google's answer. The report's `note` says so.
+  - A day Google lists with no data does not hold back the other removals.
+
+### When you set things up
+
+- Clearer messages:
+  - If the Google Health API is not enabled in your Google Cloud project, a sync says so. It gives the page to enable it on. `google-health-mcp auth` tells you as well, once you have signed in.
+  - If your authorisation does not cover the live data you ask for, the error names the missing permission. It also names the command that grants it.
+- Simpler paths:
+  - A leading `~` in `GOOGLE_HEALTH_MCP_CONFIG_DIR` or `GOOGLE_HEALTH_MCP_DB_PATH` means your home directory.
+- A more private cache:
+  - On Linux and macOS, only your account can read a new cache. If another account should read it too, give it access yourself.
+
+### After upgrading
+
+- To make a cache you already have private, run `chmod 600 ~/.local/share/google-health-mcp/google_health.db`, or use the path you set. Other accounts on the same computer can usually read a cache made by an earlier release.
+- If a stretch of days is missing from your history, run `google-health-mcp sync --since <first missing date> --until <last missing date>`. An earlier release could leave such a gap, and this one does not find it for you.
+- If you set one of the two paths with a `~`, an earlier release may have kept its files in a folder named `~`, inside the folder the server was started from. In a terminal, always write that folder as `"./~"`, with the quotes. A plain `~` means your whole home directory, so never delete it. Stop the server, then move the files to the path you meant. They replace any new ones there.
+
+### For developers
+
+- An API that is not enabled is recorded in the sync log as an error, not an authorisation failure. `doctor` grades it as a warning.
 
 ## 1.13.1 - 2026-12-22
 
