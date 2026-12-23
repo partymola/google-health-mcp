@@ -1,10 +1,84 @@
 """Tests for the SQLite database layer."""
 
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 
 import pytest
 
 from google_health_mcp import db
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits; Windows uses ACLs")
+class TestWhoCanReadTheCache:
+    @pytest.fixture(autouse=True)
+    def _permissive_umask(self):
+        """The common default, under which a plain create is readable by everyone."""
+        before = os.umask(0o022)
+        yield
+        os.umask(before)
+
+    def _mode(self, path):
+        return oct(path.stat().st_mode & 0o777)
+
+    def test_a_new_cache_and_its_new_folder_are_the_owners_alone(self, tmp_path):
+        path = tmp_path / "share" / "cache" / "health.db"
+        db.get_db(path).close()
+        assert (self._mode(path), self._mode(path.parent)) == ("0o600", "0o700")
+        # Only the cache's own folder: the ones above it may be shared.
+        assert self._mode(path.parent.parent) == "0o755"
+
+    def test_a_folder_and_a_cache_that_exist_keep_their_modes(self, tmp_path):
+        folder = tmp_path / "shared"
+        folder.mkdir()
+        folder.chmod(0o755)
+        path = folder / "health.db"
+        db.get_db(path).close()
+        path.chmod(0o644)
+        db.get_db(path).close()
+        assert (self._mode(path), self._mode(folder)) == ("0o644", "0o755")
+
+    def test_a_link_to_a_cache_not_made_yet_makes_a_private_one(self, tmp_path):
+        target, link = tmp_path / "target.db", tmp_path / "link.db"
+        link.symlink_to(target)
+        db.get_db(link).close()
+        assert self._mode(target) == "0o600"
+
+    def test_an_in_memory_database_makes_no_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        db.get_db(":memory:").close()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores modes")
+    def test_a_cache_that_cannot_be_made_is_still_sqlites_error(self, tmp_path):
+        tmp_path.chmod(0o500)
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                db.get_db(tmp_path / "health.db")
+        finally:
+            tmp_path.chmod(0o700)
+
+    def test_opening_a_cache_in_use_leaves_its_lock_held(self, tmp_path):
+        """POSIX drops a process's locks on a file when it closes any descriptor of it."""
+        path = tmp_path / "health.db"
+        holder = db.get_db(path)
+        holder.execute("BEGIN EXCLUSIVE")
+        db._create_private(path)
+        other = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sqlite3, sys\n"
+                "sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN EXCLUSIVE')",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        holder.close()
+        assert "database is locked" in other.stderr
 
 
 class TestSchema:

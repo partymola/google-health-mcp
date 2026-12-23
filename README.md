@@ -296,7 +296,7 @@ By default the server syncs on demand, so no cron job is needed. Set `GOOGLE_HEA
 
 Typical uses:
 
-- **Several machines, one cache** - one host runs `google-health-mcp sync` from cron or systemd against a shared database; the others set `GOOGLE_HEALTH_MCP_OFFLINE=1`, point `GOOGLE_HEALTH_MCP_DB_PATH` at the same file, and only read.
+- **Several machines, one cache** - one host runs `google-health-mcp sync` from cron or systemd against a shared database; the others set `GOOGLE_HEALTH_MCP_OFFLINE=1`, point `GOOGLE_HEALTH_MCP_DB_PATH` at the same file, and only read. On Linux and macOS a new cache file is readable by the account that created it alone, so if a reader runs under another account, change the file's mode, and its folder's if the server created that too.
 - **CI and privacy** - run queries with no network access and no credentials.
 
 ## Rate limits
@@ -312,6 +312,8 @@ This server keeps your health data on your machine. It has no backend, sends not
 What happens to a tool's reply is up to your MCP client. A client using a hosted model, such as Claude Code, sends the data a tool returns to that model's provider. To keep everything on your machine, use a local model.
 
 The token file and the cache are not encrypted by this server. Keep them on an encrypted disk, such as one using LUKS, FileVault or BitLocker.
+
+On Linux and macOS a new cache is created readable by your account alone, and so is its folder when the server creates that. A cache or folder that already exists keeps its permissions; `chmod 600` on the cache file restricts one made by 1.13.1 or earlier.
 
 This server is not a medical device. Do not rely on it, or on a model reading from it, for a diagnosis or a treatment decision.
 

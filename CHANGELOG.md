@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A weight or body-fat figure you import over one from Google stays when you later delete the weigh-in in the app.
 - A leading `~` in `GOOGLE_HEALTH_MCP_CONFIG_DIR` or `GOOGLE_HEALTH_MCP_DB_PATH` now means your home directory. An MCP client passes it as typed, so the server looked in a folder called `~` where it was started, and made its cache there. If you set one of these with a `~`, look for that folder: anything in it can be moved to the path you meant.
 
+### Security
+
+- On Linux and macOS a new cache file is created readable by your account alone, and so is its folder when the server creates it. Other accounts on the same computer could usually read it. A cache you already have keeps its permissions: run `chmod 600 ~/.local/share/google-health-mcp/google_health.db`, or the path you set, to restrict it. If another account is meant to read a new cache, give it access yourself.
+
 ## 1.13.1 - 2026-12-22
 
 ### Fixed

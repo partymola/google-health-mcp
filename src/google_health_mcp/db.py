@@ -5,7 +5,7 @@ import os
 import sqlite3
 import zlib
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -371,10 +371,25 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _create_private(path: Path) -> None:
+    """Create the cache file readable by its owner alone, if there is none yet.
+
+    SQLite would create it with whatever the umask allows, usually readable
+    by every local user. O_EXCL refuses a file that exists, and it is what
+    keeps SQLite's locks: closing a second descriptor on an open database
+    drops every lock this process holds on it. It also refuses a link, so a
+    link is followed first. A failure is left for SQLite to report.
+    """
+    with suppress(OSError):
+        os.close(os.open(os.path.realpath(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
 def get_db(db_path: Path | str | None = None) -> sqlite3.Connection:
     """Open a database connection and ensure the schema exists."""
     path = Path(db_path) if db_path is not None else DB_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if str(path) != ":memory:":
+        _create_private(path)
     conn = sqlite3.connect(str(path))
     try:
         conn.row_factory = sqlite3.Row
