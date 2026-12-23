@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,7 @@ from google_health_mcp.errors import (
     RejectedEntry,
     WriteNotGranted,
 )
-from google_health_mcp.tools import food_tools, log_tools, sync_tools
+from google_health_mcp.tools import log_tools, sync_tools
 
 _READ_SCOPES = " ".join(
     f"{config.GOOGLE_SCOPE_PREFIX}{n}.readonly" for n in config.GOOGLE_SCOPE_READERS
@@ -74,6 +75,49 @@ def _fake_http_error(code: int, body: dict | str = "") -> urllib.error.HTTPError
         {},
         io.BytesIO(raw),
     )
+
+
+#: The fixed "now" every write test runs at: a few days after the fixture dates,
+#: so the 30-day lookback and the no-future rule both have room either side.
+_NOW = datetime(2026, 3, 15, 12, 0, tzinfo=timezone(timedelta(hours=1)))
+
+
+@pytest.fixture(autouse=True)
+def _fixed_clock(monkeypatch):
+    monkeypatch.setattr(log_tools, "_now_local", lambda: _NOW)
+
+
+@pytest.fixture
+def utc_plus_one():
+    """Run in a fixed UTC+1 zone with no DST, so local and UTC differ by a known hour.
+
+    A test in UTC cannot tell local time sent as UTC from a correct conversion.
+    """
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "Etc/GMT-1"  # POSIX sign: GMT-1 is UTC+1.
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+def _urlopen_counting(calls: list, payload: dict | Exception):
+    """A urlopen that records each request and answers `payload` or raises it."""
+
+    def fake_urlopen(req, timeout=30):
+        calls.append((req.full_url, json.loads(req.data.decode()) if req.data else None))
+        if isinstance(payload, Exception):
+            raise payload
+        return _fake_http_response(payload)
+
+    return fake_urlopen
 
 
 class TestGoogleWriteClient:
@@ -295,7 +339,7 @@ class TestSearchFoodsTool:
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-        raw = await food_tools.health_search_foods(query='Oats "Gold"')
+        raw = await log_tools.health_search_foods(query='Oats "Gold"')
         reply = json.loads(raw)
 
         assert "/users/me/dataTypes/food/dataPoints?" in captured["url"]
@@ -325,7 +369,7 @@ class TestSearchFoodsTool:
             urllib.request, "urlopen", lambda req, timeout=30: _fake_http_response({})
         )
 
-        reply = json.loads(await food_tools.health_search_foods(query="nonexistent"))
+        reply = json.loads(await log_tools.health_search_foods(query="nonexistent"))
         assert reply["count"] == 0
         assert reply["foods"] == []
         assert "No catalog foods" in reply["message"]
@@ -334,12 +378,12 @@ class TestSearchFoodsTool:
     async def test_invalid_query_refused_before_any_request(self, bad_query):
         _write_creds(scope=_READ_SCOPES)
         with pytest.raises(ToolError) as exc_info:
-            await food_tools.health_search_foods(query=bad_query)
+            await log_tools.health_search_foods(query=bad_query)
         assert isinstance(exc_info.value.__cause__, InvalidEntryError)
 
     async def test_offline_mode_answers_cleanly(self, monkeypatch):
         monkeypatch.setattr(config, "OFFLINE_MODE", True)
-        reply = json.loads(await food_tools.health_search_foods(query="oats"))
+        reply = json.loads(await log_tools.health_search_foods(query="oats"))
         assert reply["offline_mode"] is True
         assert "Offline mode" in reply["error"]
 
@@ -925,3 +969,455 @@ asyncio.run(main())
 
         assert data["bad_meal_error"] is True
         assert data["bad_del_error"] is True
+
+
+class TestTheTimesSentToGoogle:
+    """Exact instants, in a zone where local and UTC differ, so a wrong conversion fails."""
+
+    async def test_a_food_time_is_converted_from_local_to_utc(self, monkeypatch, utc_plus_one):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            if "/dataTypes/food/dataPoints/7001" in req.full_url:
+                return _fake_http_response(_fake_catalog_food_point("7001"))
+            calls.append(json.loads(req.data.decode()))
+            return _fake_http_response(
+                {"done": True, "response": {"name": "users/1/dataTypes/nutrition-log/dataPoints/f"}}
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        await log_tools.health_log_food(
+            food_id="7001", amount=80, unit_id="147", time="2026-03-10 10:00"
+        )
+        (body,) = calls
+        assert body["nutritionLog"]["interval"] == {
+            "startTime": "2026-03-10T09:00:00Z",
+            "startUtcOffset": "3600s",
+            "endTime": "2026-03-10T09:00:01Z",
+            "endUtcOffset": "3600s",
+        }
+
+    async def test_a_workout_ends_its_duration_after_it_starts(self, monkeypatch, utc_plus_one):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            _urlopen_counting(
+                calls,
+                {"done": True, "response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}},
+            ),
+        )
+        await log_tools.health_log_workout(
+            exercise_type="RUNNING", start="2026-03-10 07:00", duration_minutes=45
+        )
+        ((_, body),) = calls
+        assert body["exercise"]["interval"] == {
+            "startTime": "2026-03-10T06:00:00Z",
+            "startUtcOffset": "3600s",
+            "endTime": "2026-03-10T06:45:00Z",
+            "endUtcOffset": "3600s",
+        }
+        assert body["exercise"]["activeDuration"] == "2700s"
+
+
+class TestSanityLimits:
+    """Typos and invented values are refused before any request, naming the limit."""
+
+    @pytest.mark.parametrize(
+        "kwargs,said",
+        [
+            ({"duration_minutes": 1441}, "at most 1,440"),
+            ({"duration_minutes": 45 * 60}, "at most 1,440"),
+            ({"kcal": 10_001}, "kcal must be at most 10,000"),
+            ({"distance_km": 500.5}, "distance_km must be at most 500"),
+            ({"start": "2062-03-10 07:00"}, "cannot be in the future"),
+            ({"start": "2026-03-15 11:30", "duration_minutes": 60}, "must have ended by now"),
+            ({"start": "2025-03-10 07:00"}, "more than 30 days ago"),
+        ],
+    )
+    async def test_a_workout_out_of_bounds_is_refused(self, monkeypatch, kwargs, said):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        args = {
+            "exercise_type": "RUNNING",
+            "start": "2026-03-10 07:00",
+            "duration_minutes": 30,
+            **kwargs,
+        }
+        with pytest.raises(ToolError, match=said) as exc_info:
+            await log_tools.health_log_workout(**args)
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+
+    @pytest.mark.parametrize(
+        "kwargs,said",
+        [
+            ({"amount": 5_001}, "amount must be at most 5,000"),
+            ({"time": "2026-03-15 12:06"}, "cannot be in the future"),
+            ({"time": "2026-02-01 08:00"}, "more than 30 days ago"),
+        ],
+    )
+    async def test_a_food_entry_out_of_bounds_is_refused(self, monkeypatch, kwargs, said):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        args = {"food_id": "7001", "amount": 80, "unit_id": "147", **kwargs}
+        with pytest.raises(ToolError, match=said) as exc_info:
+            await log_tools.health_log_food(**args)
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+
+    @pytest.mark.parametrize(
+        "start,end,ok",
+        [
+            (_NOW + timedelta(minutes=5), _NOW + timedelta(minutes=5), True),
+            (_NOW, _NOW + timedelta(minutes=5, seconds=1), False),
+            (_NOW + timedelta(minutes=5, seconds=1), _NOW + timedelta(minutes=6), False),
+            (_NOW - timedelta(days=30), _NOW - timedelta(days=30), True),
+            (_NOW - timedelta(days=30, seconds=1), _NOW - timedelta(days=29), False),
+        ],
+    )
+    def test_the_interval_boundaries(self, start, end, ok):
+        if ok:
+            log_tools._check_interval(start, end, _NOW)
+        else:
+            with pytest.raises(InvalidEntryError):
+                log_tools._check_interval(start, end, _NOW)
+
+    def test_the_boundaries_compare_instants_not_wall_clocks(self):
+        """The same instant written in UTC is neither future nor past."""
+        same = _NOW.astimezone(timezone.utc)
+        log_tools._check_interval(same, same + timedelta(minutes=5), _NOW)
+
+
+class TestDeleteIsGated:
+    """Every refusal happens before a request is sent."""
+
+    @pytest.mark.parametrize(
+        "write_enabled,scope,data_type,said",
+        [
+            (False, _ALL_SCOPES, "exercise", "GOOGLE_HEALTH_MCP_WRITE=1"),
+            (True, _READ_SCOPES, "nutrition-log", "nutrition.writeonly"),
+            (
+                True,
+                f"{_READ_SCOPES} {config.GOOGLE_SCOPE_PREFIX}nutrition.writeonly",
+                "exercise",
+                "activity_and_fitness.writeonly",
+            ),
+        ],
+    )
+    async def test_delete_is_refused_without_permission(
+        self, monkeypatch, write_enabled, scope, data_type, said
+    ):
+        _write_creds(scope=scope)
+        monkeypatch.setattr(config, "WRITE_ENABLED", write_enabled)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, {"done": True}))
+        with pytest.raises(ToolError, match=said) as exc_info:
+            await log_tools.health_delete_logged_entry(data_type=data_type, entry_id="abc-123")
+        assert isinstance(exc_info.value.__cause__, WriteNotGranted)
+        assert calls == []
+
+    async def test_delete_in_offline_mode_sends_nothing(self, monkeypatch):
+        monkeypatch.setattr(config, "OFFLINE_MODE", True)
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, {"done": True}))
+        reply = json.loads(
+            await log_tools.health_delete_logged_entry(data_type="exercise", entry_id="abc-123")
+        )
+        assert reply["offline_mode"] is True
+        assert "deleted" not in reply
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "entry_id", ["a/b", "..", "abc?x=1", "users/4242/dataTypes/exercise/dataPoints/w"]
+    )
+    async def test_an_id_that_is_not_a_short_id_sends_nothing(self, monkeypatch, entry_id):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, {"done": True}))
+        with pytest.raises(ToolError, match="entry_id field") as exc_info:
+            await log_tools.health_delete_logged_entry(data_type="exercise", entry_id=entry_id)
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+        assert "4242" not in str(exc_info.value)
+        assert calls == []
+
+
+#: Planted in every failing answer: none of it may reach a message.
+_SENTINEL_BODY = {
+    "error": {
+        "code": 404,
+        "message": "SENTINEL-7f3a users/4242/dataTypes/exercise/dataPoints/w",
+        "status": "NOT_FOUND",
+    }
+}
+
+
+class TestAFailedDeleteIsNeverASuccess:
+    """Each way a delete can fail raises, says what happened, and carries nothing from Google."""
+
+    @pytest.mark.parametrize(
+        "answer,expected",
+        [
+            (_fake_http_error(404, _SENTINEL_BODY), "API error 404 for exercise batchDelete"),
+            (_fake_http_error(400, _SENTINEL_BODY), None),
+            (
+                _fake_http_error(500, _SENTINEL_BODY),
+                "API error 500 for exercise batchDelete. The entry may or may not have been "
+                "deleted; check with live=True before trying again.",
+            ),
+            (
+                _fake_http_error(504, _SENTINEL_BODY),
+                "Google timed out serving the request. The entry may or may not have been "
+                "deleted; check with live=True before trying again.",
+            ),
+            (
+                urllib.error.URLError("SENTINEL-7f3a"),
+                "Network error. Check your connection. The entry may or may not have been "
+                "deleted; check with live=True before trying again.",
+            ),
+            (
+                {"done": True, "error": _SENTINEL_BODY["error"]},
+                "Operation failed for exercise batchDelete",
+            ),
+            (
+                {"done": False, "name": "operations/SENTINEL-7f3a"},
+                "Operation did not complete immediately for exercise batchDelete. "
+                "Check with live=True before trying again.",
+            ),
+        ],
+    )
+    async def test_it_raises_with_a_fixed_message(self, monkeypatch, answer, expected):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, answer))
+        with pytest.raises(ToolError) as exc_info:
+            await log_tools.health_delete_logged_entry(data_type="exercise", entry_id="w")
+        cause = exc_info.value.__cause__
+        if expected is not None:
+            assert str(cause) == expected
+        else:
+            assert isinstance(cause, RejectedEntry)
+        said = str(exc_info.value)
+        assert "SENTINEL" not in said
+        assert "4242" not in said
+        assert 'deleted": true' not in said
+        assert len(calls) == 1
+
+    async def test_a_403_is_reported_as_a_refusal(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            _urlopen_counting(calls, _fake_http_error(403, _SENTINEL_BODY)),
+        )
+        with pytest.raises(ToolError, match="Google refused the request") as exc_info:
+            await log_tools.health_delete_logged_entry(data_type="exercise", entry_id="w")
+        assert "SENTINEL" not in str(exc_info.value)
+        assert len(calls) == 1
+
+    async def test_a_create_still_says_recorded(self, monkeypatch):
+        """The delete wording is the delete's alone."""
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        monkeypatch.setattr(
+            urllib.request, "urlopen", _urlopen_counting([], _fake_http_error(500, _SENTINEL_BODY))
+        )
+        with pytest.raises(ToolError) as exc_info:
+            await log_tools.health_log_workout(
+                exercise_type="RUNNING", start="2026-03-10 07:00", duration_minutes=30
+            )
+        assert str(exc_info.value.__cause__) == (
+            "API error 500 for exercise create. The entry may or may not have been "
+            "recorded; check with live=True before trying again."
+        )
+
+
+class TestTheSearchFilter:
+    """The query reaches Google as one string literal, and nothing unrelated comes back."""
+
+    @pytest.mark.parametrize(
+        "query,literal",
+        [
+            ('Oats "Gold"', '"Oats \\"Gold\\""'),
+            ("oats\\", '"oats\\\\"'),
+            ('oats" OR food.display_name = "x', '"oats\\" OR food.display_name = \\"x"'),
+        ],
+    )
+    def test_the_query_is_one_escaped_literal(self, query, literal):
+        assert api._food_name_filter(query) == f"food.display_name = {literal}"
+
+    async def test_a_query_too_long_is_refused_before_any_request(self):
+        _write_creds(scope=_READ_SCOPES)
+        with pytest.raises(ToolError, match="at most 100") as exc_info:
+            await log_tools.health_search_foods(query="o" * 101)
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+
+    async def test_unrelated_results_are_dropped(self, monkeypatch):
+        """Measured: a term that matches nothing can still be answered with other foods."""
+        _write_creds(scope=_READ_SCOPES)
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _fake_http_response(
+                {
+                    "dataPoints": [
+                        _fake_catalog_food_point("1", "Fictional Oats"),
+                        _fake_catalog_food_point("2", "Fictional Plum Jam"),
+                    ]
+                }
+            ),
+        )
+        reply = json.loads(await log_tools.health_search_foods(query="oats"))
+        assert [f["food_id"] for f in reply["foods"]] == ["1"]
+
+    async def test_a_match_on_brand_alone_is_kept(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _fake_http_response(
+                {"dataPoints": [_fake_catalog_food_point("1", "Fictional Granola")]}
+            ),
+        )
+        reply = json.loads(await log_tools.health_search_foods(query="example mills"))
+        assert reply["count"] == 1
+
+    async def test_a_refused_filter_says_so_and_nothing_more(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+
+        def refuse(req, timeout=30):
+            raise _fake_http_error(400, _SENTINEL_BODY)
+
+        monkeypatch.setattr(urllib.request, "urlopen", refuse)
+        with pytest.raises(ToolError) as exc_info:
+            await log_tools.health_search_foods(query="oats")
+        assert str(exc_info.value.__cause__) == (
+            "API error 400 for food list: Google refused the food name filter, "
+            "so catalog search is unavailable."
+        )
+        assert "SENTINEL" not in str(exc_info.value)
+
+
+def test_the_write_gate_covers_exactly_these_tools():
+    """Registration of this set is pinned both ways in test_seams; this pins the set itself."""
+    assert {fn.__name__ for fn in log_tools._WRITE_TOOLS} == {
+        "health_search_foods",
+        "health_log_food",
+        "health_log_workout",
+        "health_delete_logged_entry",
+    }
+
+
+class TestWhatTheMutationRunFound:
+    """Behaviours a local mutation run showed no test pinned."""
+
+    async def test_seconds_in_a_local_time_are_kept(self, monkeypatch, utc_plus_one):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            _urlopen_counting(
+                calls,
+                {"done": True, "response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}},
+            ),
+        )
+        await log_tools.health_log_workout(
+            exercise_type="RUNNING", start="2026-03-10 07:00:30", duration_minutes=1
+        )
+        ((_, body),) = calls
+        assert body["exercise"]["interval"]["startTime"] == "2026-03-10T06:00:30Z"
+        assert body["exercise"]["interval"]["endTime"] == "2026-03-10T06:01:30Z"
+
+    async def test_each_limit_itself_and_zero_are_accepted(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            _urlopen_counting(
+                calls,
+                {"done": True, "response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}},
+            ),
+        )
+        for kcal, distance in ((0, 0), (log_tools.MAX_WORKOUT_KCAL, 500)):
+            await log_tools.health_log_workout(
+                exercise_type="RUNNING",
+                start="2026-03-14 07:00",
+                duration_minutes=log_tools.MAX_WORKOUT_MINUTES,
+                kcal=kcal,
+                distance_km=distance,
+            )
+        assert [c[1]["exercise"]["metricsSummary"] for c in calls] == [
+            {"caloriesKcal": 0, "distanceMillimeters": 0},
+            {"caloriesKcal": 10_000, "distanceMillimeters": 500_000_000},
+        ]
+
+    async def test_the_search_sends_the_filter_and_page_size_by_their_names(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, {}))
+        await log_tools.health_search_foods(query="oats")
+        ((url, _),) = calls
+        assert "filter=food.display_name+%3D+%22oats%22" in url
+        assert "pageSize=10" in url
+
+    def test_the_client_refuses_a_delete_id_that_is_a_path(self):
+        """A second guard below the tool's own, so a path never reaches a URL."""
+        for bad in ("a/b", "", "..", 7):
+            with pytest.raises(ValueError):
+                api.delete_google_data_point("exercise", bad)
+        with pytest.raises(ValueError):
+            api.delete_google_data_point("sleep", "abc")
+
+    def test_a_catalog_lookup_is_a_read_and_is_retried(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+        monkeypatch.setattr(api.time, "sleep", lambda s: None)
+        answers = [_fake_http_error(503), _fake_http_response(_fake_catalog_food_point("7001"))]
+        urls = []
+
+        def fake_urlopen(req, timeout=30):
+            urls.append(req.full_url)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        assert api.get_google_food("7001")["food_id"] == "7001"
+        assert len(urls) == 2
+        with pytest.raises(ValueError):
+            api.get_google_food("../7001")
+
+    def test_a_private_food_is_normalised_with_its_language_and_default_serving_first(self):
+        point = _fake_catalog_food_point("7001", "Fictional Porridge")
+        food = point["food"]
+        food["accessLevel"] = "FOOD_ACCESS_LEVEL_PRIVATE"
+        food["defaultServing"]["foodMeasurementUnit"] = (
+            "users/1/dataTypes/food-measurement-unit/dataPoints/88"
+        )
+        food["defaultServing"]["foodMeasurementUnitDisplayName"] = "bowl"
+        food["servings"] = [
+            "not a serving",
+            {"amount": 1},
+            *food["servings"],
+            food["servings"][0],
+        ]
+        item = api._normalize_food_point(point)
+        assert item["access_level"] == "private"
+        assert item["language"] == "en_GB"
+        assert [s["unit_id"] for s in item["servings"]] == ["88", "147", "304"]
+        assert item["servings"][0]["unit"] == "bowl"
+        public = api._normalize_food_point(_fake_catalog_food_point("7002"))
+        assert public["access_level"] == "public"
+        assert api._normalize_food_point({"name": point["name"]}) is None
+        assert api._normalize_food_point({"food": food}) is None

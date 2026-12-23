@@ -345,13 +345,16 @@ def _google_request(
     retry_server_errors: bool = True,
     is_write: bool = False,
     default_method: str | None = None,
+    outcome: str = "recorded",
 ) -> dict:
     """Send one authenticated request against the Google Health API.
 
     Reads retry on 500, 502 and 503 after each of `SERVER_ERROR_WAITS`. Writes
     pass `retry_server_errors=False` and `is_write=True`: create has no client
     idempotency key, so repeating a failed write risks duplicate entries, and a
-    400 becomes `RejectedEntry` without quoting the response body.
+    400 becomes `RejectedEntry` without quoting the response body. `outcome`
+    is the word a write's uncertain-state warning uses: "recorded" for a
+    create, "deleted" for a delete.
     """
     if config.OFFLINE_MODE:
         raise HealthOfflineError(
@@ -377,6 +380,9 @@ def _google_request(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=payload, headers=headers)
     op = _operation(path, default_method or ("create" if is_write else "list"))
+    uncertain = (
+        f"The entry may or may not have been {outcome}; check with live=True before trying again."
+    )
     waits = (*SERVER_ERROR_WAITS, None) if retry_server_errors else (None,)
     # The trailing None is the last attempt, whose server error is reported.
     for wait in waits:
@@ -398,10 +404,7 @@ def _google_request(
             if e.code == 504:
                 msg = "Google timed out serving the request."
                 if is_write:
-                    msg += (
-                        " The entry may or may not have been recorded; "
-                        "check with live=True before trying again."
-                    )
+                    msg += f" {uncertain}"
                 raise GoogleGatewayTimeout(msg) from e
             if e.code == 400 and _is_account_not_linked(e):
                 raise AccountNotLinked(ACCOUNT_NOT_LINKED_MESSAGE) from e
@@ -411,10 +414,7 @@ def _google_request(
                 ) from e
             msg = f"API error {e.code} for {op}"
             if is_write and e.code in (500, 502, 503):
-                msg += (
-                    ". The entry may or may not have been recorded; "
-                    "check with live=True before trying again."
-                )
+                msg += f". {uncertain}"
             raise HealthAPIError(msg, status_code=e.code) from e
         except (OSError, http.client.HTTPException) as e:
             # A timeout, a refused or reset connection, a failed lookup, or a
@@ -422,10 +422,7 @@ def _google_request(
             # likely to fare the same.
             msg = "Network error. Check your connection."
             if is_write:
-                msg += (
-                    " The entry may or may not have been recorded; "
-                    "check with live=True before trying again."
-                )
+                msg += f" {uncertain}"
             raise HealthNetworkError(msg) from e
 
     try:
@@ -471,7 +468,7 @@ _DATA_POINT_NAME = re.compile(
 )
 
 
-def google_write(path: str, body: dict) -> dict:
+def google_write(path: str, body: dict, *, outcome: str = "recorded") -> dict:
     """One authenticated write POST against the Google Health API.
 
     Never retries on 5xx: Google Health create endpoints have no client-supplied
@@ -480,7 +477,9 @@ def google_write(path: str, body: dict) -> dict:
     without quoting any response content.
     """
     op = _operation(path, "create")
-    envelope = _google_request(path, {}, body, retry_server_errors=False, is_write=True)
+    envelope = _google_request(
+        path, {}, body, retry_server_errors=False, is_write=True, outcome=outcome
+    )
     if "error" in envelope:
         raise HealthAPIError(f"Operation failed for {op}")
     if envelope.get("done") is False:
@@ -609,22 +608,59 @@ def _normalize_food_point(point) -> dict | None:
     return out
 
 
+def _food_name_filter(query: str) -> str:
+    """The `food` list filter that searches the catalog by display name.
+
+    Measured, not documented: Google's filter reference lists no field for the
+    `food` type, and its docs say only to list `food` to find ids. Probed on
+    2026-12-23: an unknown field is refused with 400, so the filter is applied
+    rather than ignored; matching is case-insensitive and partial ("oat" finds
+    names containing "oats"), not equality; and a term that matches nothing
+    can still be answered with unrelated foods, which `search_google_foods`
+    drops. The query is one escaped string literal, so it cannot add clauses.
+    """
+    escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+    return f'food.display_name = "{escaped}"'
+
+
+def _shares_a_word(item: dict, words: list[str]) -> bool:
+    text = " ".join(
+        v for v in (item.get("name"), item.get("brand")) if isinstance(v, str)
+    ).casefold()
+    return any(w in text for w in words)
+
+
 def search_google_foods(query: str, page_size: int = 10) -> list[dict]:
     """Search Google Health's food catalog by display name.
 
-    Uses the `food` data type's AIP-160 `food.display_name = "..."` filter
-    under `nutrition.readonly`, returning normalized items with short `food_id`
-    and `unit_id` values and never exposing account user IDs.
+    Uses the undocumented filter in `_food_name_filter` under
+    `nutrition.readonly`, returning normalized items with short `food_id` and
+    `unit_id` values and never exposing account user IDs. Items whose name
+    and brand share no word with the query are dropped. A 400 means Google
+    refused the filter, reported as such, never with the response body.
     """
-    escaped = query.replace("\\", "\\\\").replace('"', '\\"')
-    body = google_get(
-        "users/me/dataTypes/food/dataPoints",
-        {"filter": f'food.display_name = "{escaped}"', "pageSize": page_size},
-    )
+    try:
+        body = google_get(
+            "users/me/dataTypes/food/dataPoints",
+            {"filter": _food_name_filter(query), "pageSize": page_size},
+        )
+    except HealthAPIError as e:
+        if e.status_code == 400:
+            raise HealthAPIError(
+                "API error 400 for food list: Google refused the food name filter, "
+                "so catalog search is unavailable.",
+                status_code=400,
+            ) from e
+        raise
     points = body.get("dataPoints")
     if points is not None and not isinstance(points, list):
         raise HealthAPIError("Google returned an unexpected response shape.")
-    return [item for p in (points or []) if (item := _normalize_food_point(p)) is not None]
+    words = query.casefold().split()
+    return [
+        item
+        for p in (points or [])
+        if (item := _normalize_food_point(p)) is not None and _shares_a_word(item, words)
+    ]
 
 
 def get_google_food(food_id: str) -> dict | None:
@@ -690,6 +726,7 @@ def delete_google_data_point(data_type: str, entry_id: str) -> None:
     google_write(
         f"users/me/dataTypes/{data_type}/dataPoints:batchDelete",
         {"names": [f"users/me/dataTypes/{data_type}/dataPoints/{entry_id}"]},
+        outcome="deleted",
     )
 
 

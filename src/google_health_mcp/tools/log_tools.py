@@ -1,9 +1,10 @@
 """Opt-in write tools for logging food entries and workouts to Google Health.
 
-Tools here are registered on the MCP server only when `GOOGLE_HEALTH_MCP_WRITE`
-is truthy (`config.WRITE_ENABLED`). They write straight to the Google Health
-API without touching the local SQLite cache; new or deleted entries appear via
-`live=True` or the next sync, keeping cache reconciliation rules intact.
+Tools here, food catalog search included, are registered on the MCP server
+only when `GOOGLE_HEALTH_MCP_WRITE` is truthy (`config.WRITE_ENABLED`). They
+write straight to the Google Health API without touching the local SQLite
+cache; new or deleted entries appear via `live=True` or the next sync, keeping
+cache reconciliation rules intact.
 """
 
 import re
@@ -41,6 +42,21 @@ _LOCAL_DATETIME = re.compile(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d
 _EXERCISE_TYPE = re.compile(r"[A-Z][A-Z0-9_]*")
 #: Single data point identifier (short ID after `dataPoints/`, never a full resource name).
 _ENTRY_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+#: Sanity limits. They catch typos and invented values, not physiology.
+#: A timestamp may sit this far ahead of now, for a slightly fast clock.
+MAX_FUTURE_SKEW = timedelta(minutes=5)
+#: How far back an entry may be dated: the read tools' default 30-day window,
+#: so whatever is written can be found, and deleted, with a default read.
+MAX_LOOKBACK = timedelta(days=30)
+MAX_WORKOUT_MINUTES = 24 * 60
+MAX_WORKOUT_KCAL = 10_000
+MAX_WORKOUT_DISTANCE_KM = 500
+#: Unit-blind: the amount is in whatever unit the catalog serving uses, grams
+#: or servings alike, so this catches only gross slips.
+MAX_FOOD_AMOUNT = 5_000
+#: Longest search query accepted.
+MAX_QUERY_LENGTH = 100
 
 _CACHE_NOTE = (
     "Local cache was not modified; query with live=True to see the change before the next sync."
@@ -91,9 +107,26 @@ def _session_interval(start_dt: datetime, end_dt: datetime) -> dict[str, str]:
     }
 
 
-def _check_non_negative(value: float, field_name: str) -> None:
+def _check_non_negative(value: float, field_name: str, maximum: float) -> None:
     if not config.is_number(value) or value < 0:
         raise InvalidEntryError(f"{field_name} must be a non-negative number.")
+    if value > maximum:
+        raise InvalidEntryError(f"{field_name} must be at most {maximum:,}.")
+
+
+def _check_interval(start_dt: datetime, end_dt: datetime, now: datetime) -> None:
+    """Refuse an entry dated in the future or more than `MAX_LOOKBACK` ago.
+
+    Compares aware instants, so a local timestamp and a UTC one cannot be
+    confused. The end is checked too: a logged workout must have finished.
+    """
+    latest = now + MAX_FUTURE_SKEW
+    if start_dt > latest or end_dt > latest:
+        raise InvalidEntryError("The entry cannot be in the future; it must have ended by now.")
+    if start_dt < now - MAX_LOOKBACK:
+        raise InvalidEntryError(
+            f"The entry cannot be dated more than {MAX_LOOKBACK.days} days ago."
+        )
 
 
 def _require_write_permission(data_type: str) -> None:
@@ -114,6 +147,56 @@ def _require_write_permission(data_type: str) -> None:
             f"The Google authorisation lacks {scope_name}.writeonly, so {data_type} entries "
             "cannot be written or deleted. Run: GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth"
         )
+
+
+@require_auth
+async def health_search_foods(query: str) -> str:
+    """Search Google Health's food catalog by name.
+
+    Queries the live Google Health `food` data type (under `nutrition.readonly`)
+    and returns matching public catalog entries and private custom foods with
+    their `food_id`, nutritional values for the default serving, and valid
+    serving units (`unit_id`, unit label, and multiplier relative to the
+    default serving). Pass a returned `food_id` and `unit_id` with the consumed
+    `amount` to `health_log_food`. Registered only with
+    `GOOGLE_HEALTH_MCP_WRITE=1`, since its only use is to feed that tool.
+
+    This is always a live API call (the food catalog is not cached locally).
+    Google matches words case-insensitively and partially ("oat" finds
+    "oats"), and returns up to 10 matches across locales; use specific
+    product or brand terms if results are broad. Results whose name and brand
+    share no word with the query are dropped.
+
+    Args:
+        query: Food name or brand to search for (e.g. "chicken breast",
+            "Isey Skyr", "oats"), at most 100 characters.
+
+    Returns query, foods (list of matching catalog items with food_id, name,
+    optional brand/language, default_serving, energy_kcal, macros, and
+    servings), and count.
+    """
+    if not isinstance(query, str):
+        raise InvalidEntryError("query must be a non-empty string.")
+    cleaned = query.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise InvalidEntryError("query must be a non-empty single-line string.")
+    if len(cleaned) > MAX_QUERY_LENGTH:
+        raise InvalidEntryError(f"query must be at most {MAX_QUERY_LENGTH} characters.")
+
+    foods = await anyio.to_thread.run_sync(lambda: api.search_google_foods(cleaned))
+    if not foods:
+        return format_response(
+            {
+                "query": cleaned,
+                "foods": [],
+                "count": 0,
+                "message": (
+                    "No catalog foods matched this query. Try a shorter word, the singular, "
+                    "or a brand name."
+                ),
+            }
+        )
+    return format_response({"query": cleaned, "foods": foods, "count": len(foods)})
 
 
 @require_auth
@@ -138,15 +221,16 @@ async def health_log_food(
     Args:
         food_id: Short food catalog ID returned by `health_search_foods`
             (not a full `users/...` resource name).
-        amount: Quantity consumed in the chosen serving unit (must be > 0,
-            e.g. 200 for 200 grams or 1.5 for 1.5 servings).
+        amount: Quantity consumed in the chosen serving unit (must be > 0
+            and at most 5,000, e.g. 200 for 200 grams or 1.5 for 1.5 servings).
         unit_id: Short serving measurement unit ID from the catalog item's
             `servings` or `default_serving` (e.g. "147" for grams).
         meal_type: Optional meal category. Options: BEFORE_BREAKFAST,
             BREAKFAST, BEFORE_LUNCH, LUNCH, BEFORE_DINNER, DINNER,
             AFTER_DINNER, SNACK, ANYTIME.
         time: Optional local timestamp as "YYYY-MM-DD HH:MM" (defaults to now;
-            UTC offset comes from this machine's local time zone).
+            UTC offset comes from this machine's local time zone). Must not
+            be in the future or more than 30 days ago.
 
     Returns data_type, entry_id (short ID, suitable for
     `health_delete_logged_entry`), date, food_id, food_name, serving, the
@@ -160,6 +244,8 @@ async def health_log_food(
         )
     if not config.is_number(amount) or amount <= 0:
         raise InvalidEntryError("amount must be a positive number.")
+    if amount > MAX_FOOD_AMOUNT:
+        raise InvalidEntryError(f"amount must be at most {MAX_FOOD_AMOUNT:,}.")
     if not isinstance(unit_id, str) or not _ENTRY_ID.fullmatch(unit_id):
         raise InvalidEntryError(
             "unit_id must be a short measurement unit identifier from health_search_foods, "
@@ -170,6 +256,7 @@ async def health_log_food(
 
     start_dt = _parse_local_datetime(time, "time") if time is not None else _now_local()
     end_dt = (start_dt.astimezone(timezone.utc) + timedelta(seconds=1)).astimezone()
+    _check_interval(start_dt, end_dt, _now_local())
 
     _require_write_permission("nutrition-log")
 
@@ -272,10 +359,12 @@ async def health_log_workout(
             "WEIGHTLIFTING", "SWIMMING", "HIKING", "YOGA", "HIIT", "WORKOUT",
             "OTHER"). Open set; Google rejects unknown values with 400.
         start: Local start time as "YYYY-MM-DD HH:MM" (UTC offset comes from
-            this machine's local time zone).
-        duration_minutes: Workout duration in minutes (must be > 0).
-        kcal: Optional total calories burned in kilocalories (must be >= 0).
-        distance_km: Optional total distance in kilometres (must be >= 0;
+            this machine's local time zone). The workout must have ended by
+            now and started no more than 30 days ago.
+        duration_minutes: Workout duration in minutes (must be > 0 and at
+            most 1,440, i.e. 24 hours).
+        kcal: Optional total calories burned in kilocalories (0 to 10,000).
+        distance_km: Optional total distance in kilometres (0 to 500;
             converted to millimetres for the API).
         notes: Optional free-form notes for the workout.
 
@@ -294,18 +383,23 @@ async def health_log_workout(
         )
     if not config.is_number(duration_minutes) or duration_minutes <= 0:
         raise InvalidEntryError("duration_minutes must be a positive number.")
+    if duration_minutes > MAX_WORKOUT_MINUTES:
+        raise InvalidEntryError(
+            f"duration_minutes must be at most {MAX_WORKOUT_MINUTES:,} (24 hours)."
+        )
     duration_seconds = round(duration_minutes * 60)
     if duration_seconds < 1:
         raise InvalidEntryError("duration_minutes must be at least one second.")
     if kcal is not None:
-        _check_non_negative(kcal, "kcal")
+        _check_non_negative(kcal, "kcal", MAX_WORKOUT_KCAL)
     if distance_km is not None:
-        _check_non_negative(distance_km, "distance_km")
+        _check_non_negative(distance_km, "distance_km", MAX_WORKOUT_DISTANCE_KM)
     if notes is not None and not isinstance(notes, str):
         raise InvalidEntryError("notes must be a string.")
 
     start_dt = _parse_local_datetime(start, "start")
     end_dt = (start_dt.astimezone(timezone.utc) + timedelta(seconds=duration_seconds)).astimezone()
+    _check_interval(start_dt, end_dt, _now_local())
 
     _require_write_permission("exercise")
 
@@ -354,8 +448,11 @@ async def health_delete_logged_entry(
 
     Args:
         data_type: Data type of the entry. Options: nutrition-log, exercise.
-        entry_id: Short entry identifier returned by `health_log_food` or
-            `health_log_workout` (not a full `users/...` resource name).
+        entry_id: Short entry identifier: the `entry_id` returned by
+            `health_log_food` or `health_log_workout`, or the `entry_id` field
+            of an entry from `health_get_food_log` (with include_entries) or
+            `health_get_exercises` (not their `log_id`, which is a full
+            resource name).
 
     Returns data_type, entry_id, deleted=True, and a note about cache
     visibility.
@@ -366,8 +463,9 @@ async def health_delete_logged_entry(
         )
     if not isinstance(entry_id, str) or not _ENTRY_ID.fullmatch(entry_id):
         raise InvalidEntryError(
-            "entry_id must be a short entry identifier (letters, digits, '-' or '_'), "
-            "not a full resource path."
+            "entry_id must be a short entry identifier (letters, digits, '-' or '_'). "
+            "Pass the entry_id field from health_get_exercises or health_get_food_log, "
+            "not log_id or a full resource path."
         )
 
     _require_write_permission(data_type)
@@ -384,6 +482,7 @@ async def health_delete_logged_entry(
 
 
 _WRITE_TOOLS = (
+    health_search_foods,
     health_log_food,
     health_log_workout,
     health_delete_logged_entry,

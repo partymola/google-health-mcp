@@ -44,7 +44,6 @@ Designed for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and o
 | `health_get_core_temperature` | Body temperature readings you logged by hand |
 | `health_get_cardio_fitness` | VO2 max, where the device reports it |
 | `health_get_food_log` | Food calories and water, where logged, and each food and drink on request |
-| `health_search_foods` | Search Google Health's food catalog by name for food IDs, macros and serving units |
 | `health_get_ecg` | Electrocardiograms: classification, average rate, duration, waveform on request |
 | `health_get_irregular_rhythm` | Irregular-rhythm notifications and the windows that triggered them |
 | `health_get_devices` | Paired devices, battery level, last sync |
@@ -320,14 +319,16 @@ By default the server is strictly read-only: it requests only `.readonly` scopes
 
 3. **Pass `GOOGLE_HEALTH_MCP_WRITE=1` in your MCP client's environment** for this server. Run `GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp doctor` to verify both write scopes are granted.
 
-When enabled, three tools are registered:
+When enabled, four tools are registered:
 
+- **`health_search_foods`** - searches Google Health's food catalog by name for `food_id`s, macros and serving `unit_id`s, under the existing `nutrition.readonly` scope. It exists only to feed `health_log_food`, so it is registered only with writing on. It relies on a `food.display_name` filter that Google does not document; measured on 2026-12-23, it matches words case-insensitively and partially, and results sharing no word with the query are dropped. If Google stops accepting the filter, the tool says so rather than returning unrelated foods.
 - **`health_log_food`** - logs a catalog food entry (`food_id`, `amount`, `unit_id`, optional `meal_type`, `time`). Search with `health_search_foods` first to get a valid `food_id` and serving `unit_id` (such as grams); Google computes calories, macros and micronutrients from the catalog item. Anonymous/guessed food entries are not accepted.
 - **`health_log_workout`** - logs a workout session (`exercise_type`, `start`, `duration_minutes`, optional `kcal`, `distance_km`, `notes`).
-- **`health_delete_logged_entry`** - deletes a `nutrition-log` or `exercise` entry created by this app, using the short `entry_id` returned on create. Google's `.writeonly` scopes only permit deleting entries this OAuth client created, not ones logged in the Fitbit app.
+- **`health_delete_logged_entry`** - deletes a `nutrition-log` or `exercise` entry created by this app, using its short `entry_id`: the one returned on create, or the `entry_id` field `health_get_food_log` (with `include_entries`) and `health_get_exercises` return for each entry, so an entry whose create reply was lost can still be found and removed. Google's `.writeonly` scopes only permit deleting entries this OAuth client created, not ones logged in the Fitbit app.
 
 Notes:
 
+- Sanity limits refuse an entry before any request: no timestamp in the future (a workout must have ended), nothing dated more than 30 days back (the read tools' default window, so anything written can be found and deleted), a workout of at most 24 hours, 10,000 kcal and 500 km, and a food amount of at most 5,000 in its serving unit.
 - Writes are never retried automatically on 5xx errors because Google Health create requests have no client idempotency key. If a write fails with a server or network error, check with `live=True` before retrying to avoid duplicates.
 - Write tools do not modify the local SQLite cache. New or deleted entries appear on the next sync, or immediately via `live=True`.
 
