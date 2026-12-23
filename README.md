@@ -337,6 +337,8 @@ google-health-mcp import --data-dir /path/to/json/files/
 
 Expected file names: `heart_rate.json`, `activity.json`, `exercises.json`, `sleep.json`, `weight.json`, `spo2.json`, `hrv.json`. See `src/google_health_mcp/importer.py` for the shape each one expects. Import covers those seven types; everything else arrives by `sync`.
 
+You can import before or after syncing. An import writes only the fields your files have a value for, so on a day Google also covers, what the files lack stays as it was. A workout on a day that already holds workouts from Google is skipped, because the two sources share no id that would show two entries to be one workout. One an earlier import stored is updated instead. A workout without a date written `YYYY-MM-DD` is skipped too. The import says how many it skipped.
+
 ## Contributing
 
 See [CONTRIBUTING.md](https://github.com/partymola/google-health-mcp/blob/main/CONTRIBUTING.md) for development setup, the test workflow, and the pre-commit hook. Changes are tracked in [CHANGELOG.md](https://github.com/partymola/google-health-mcp/blob/main/CHANGELOG.md).

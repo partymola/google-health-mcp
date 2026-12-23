@@ -1,12 +1,15 @@
 """Tests for JSON data importer."""
 
 import json
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from google_health_mcp import db
+from google_health_mcp.importer import run_import
+from google_health_mcp.tools import google_sync
 
 
 class TestImporter:
@@ -237,6 +240,186 @@ class TestImporter:
             from google_health_mcp.importer import run_import
 
             run_import(tmp_path / "nonexistent")
+
+
+_DAY = "2026-03-10"
+
+
+@pytest.fixture
+def import_over(tmp_path, monkeypatch):
+    """Import files over a cache that already holds the rows given."""
+    path = tmp_path / "cache.db"
+    monkeypatch.setattr(db, "DB_PATH", path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    def run(rows, files):
+        conn = db.get_db()
+        for table, row in rows:
+            db._upsert(conn, table, row)
+        conn.commit()
+        conn.close()
+        for name, contents in files.items():
+            (data_dir / f"{name}.json").write_text(json.dumps(contents))
+        run_import(data_dir)
+        return db.get_db()
+
+    return run
+
+
+class TestAnImportOverSyncedHistory:
+    """An import adds what its files carry and clears nothing Google sent."""
+
+    @pytest.mark.parametrize("sent_as_null", [False, True], ids=["missing", "null"])
+    @pytest.mark.parametrize(
+        "table,kept,carried",
+        [
+            ("heart_rate", {"resting_hr": 60}, {"heart_rate_zones": [{"name": "Peak"}]}),
+            ("activity", {"steps": 900, "floors": 3}, {"active_minutes": 40}),
+            ("sleep", {"total_minutes": 400, "deep_minutes": 50}, {"efficiency": 90}),
+            ("weight", {"weight_kg": 70.0, "fat_pct": 20.0}, {"bmi": 22.0}),
+            ("spo2", {"avg": 96.0}, {"min": 93.0, "max": 98.0}),
+            ("hrv", {"daily_rmssd": 30.0}, {"deep_rmssd": 35.0}),
+        ],
+        ids=["heart_rate", "activity", "sleep", "weight", "spo2", "hrv"],
+    )
+    def test_a_field_the_file_lacks_keeps_its_value(
+        self, import_over, table, kept, carried, sent_as_null
+    ):
+        entry = {**(dict.fromkeys(kept) if sent_as_null else {}), **carried}
+        conn = import_over(
+            [(table, {"date": _DAY, "provider": "google", **kept})], {table: {_DAY: entry}}
+        )
+        row = dict(conn.execute(f"SELECT * FROM {table}").fetchone())
+        stored = {"zones": json.dumps(v) for v in carried.values()} if "zones" in row else carried
+        assert {c: row[c] for c in (*kept, *stored)} == {**kept, **stored}
+
+    @pytest.mark.parametrize("zones", [{}, {"heart_rate_zones": None}], ids=["missing", "null"])
+    def test_zones_the_file_lacks_keep_their_value(self, import_over, zones):
+        conn = import_over(
+            [("heart_rate", {"date": _DAY, "zones": '[{"name": "Peak"}]'})],
+            {"heart_rate": {_DAY: {"resting_hr": 61, **zones}}},
+        )
+        (row,) = db.query_heart_rate(conn, _DAY, _DAY)
+        assert (row["resting_hr"], row["zones"]) == (61, [{"name": "Peak"}])
+
+    def test_a_zero_in_the_file_is_a_value(self, import_over):
+        conn = import_over(
+            [("activity", {"date": _DAY, "floors": 3})], {"activity": {_DAY: {"floors": 0}}}
+        )
+        (row,) = db.query_activity(conn, _DAY, _DAY)
+        assert row["floors"] == 0
+
+    @pytest.mark.parametrize("table", ["heart_rate", "activity", "sleep", "weight", "spo2", "hrv"])
+    def test_a_day_the_file_has_no_values_for_makes_no_row(self, import_over, table):
+        conn = import_over([], {table: {_DAY: {}}})
+        assert conn.execute(f"SELECT * FROM {table}").fetchall() == []
+
+    def test_a_workout_field_the_file_lacks_keeps_its_value(self, import_over):
+        conn = import_over(
+            [("exercises", {"log_id": "9001", "date": _DAY, "name": "Run", "avg_hr": 120})],
+            {"exercises": {"9001": {"date": _DAY, "duration_min": 30}}},
+        )
+        (row,) = db.query_exercises(conn, _DAY, _DAY)
+        assert (row["name"], row["avg_hr"], row["duration_min"]) == ("Run", 120, 30)
+
+
+class TestWorkoutsOnADayGoogleHolds:
+    _GOOGLE = ("exercises", {"log_id": "users/1/x", "date": _DAY, "provider": "google"})
+
+    def test_they_are_skipped_and_counted(self, import_over, capsys):
+        conn = import_over(
+            [self._GOOGLE],
+            {
+                "exercises": {
+                    "9001": {"date": _DAY, "name": "Run"},
+                    "9002": {"date": _DAY, "name": "Walk"},
+                    "9003": {"date": "2026-03-11", "name": "Swim"},
+                }
+            },
+        )
+        rows = db.query_exercises(conn, "2026-03-01", "2026-03-31")
+        assert [r["log_id"] for r in rows] == ["users/1/x", "9003"]
+        said = capsys.readouterr().out
+        assert "exercises: 1 entries, 2 skipped" in said
+        assert "1 total records" in said
+        (logged,) = conn.execute("SELECT records_added FROM sync_log").fetchone()
+        assert logged == 1
+
+    def test_one_an_import_already_stored_is_updated(self, import_over, capsys):
+        """It is the import's own row under the same id, so it makes no second copy."""
+        conn = import_over(
+            [self._GOOGLE, ("exercises", {"log_id": "9001", "date": _DAY, "name": "Run"})],
+            {
+                "exercises": {
+                    "9001": {"date": _DAY, "name": "Long run"},
+                    "9002": {"date": _DAY, "name": "Walk"},
+                }
+            },
+        )
+        held = {r["log_id"]: r["name"] for r in db.query_exercises(conn, _DAY, _DAY)}
+        assert held == {"users/1/x": None, "9001": "Long run"}
+        assert "1 entries, 1 skipped" in capsys.readouterr().out
+
+    def test_a_workout_under_googles_own_id_is_still_googles(self, import_over):
+        conn = import_over(
+            [self._GOOGLE], {"exercises": {"users/1/x": {"date": _DAY, "name": "Run"}}}
+        )
+        (row,) = db.query_exercises(conn, _DAY, _DAY)
+        assert row["name"] is None
+
+    def test_a_day_holding_only_imported_ones_still_takes_more(self, import_over, capsys):
+        conn = import_over(
+            [("exercises", {"log_id": "9001", "date": _DAY})],
+            {"exercises": {"9002": {"date": _DAY, "name": "Walk"}}},
+        )
+        assert len(db.query_exercises(conn, _DAY, _DAY)) == 2
+        assert "skipped" not in capsys.readouterr().out.split("exercises:")[1].splitlines()[0]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{}, {"date": None}, {"date": ""}, {"date": "10/03/2026"}, {"date": "20260310"}, {"date": 5}],
+    ids=["missing", "null", "empty", "another-format", "compact", "number"],
+)
+def test_a_workout_with_no_usable_date_is_skipped_and_counted(import_over, capsys, bad):
+    conn = import_over(
+        [], {"exercises": {"9001": {"name": "Run", **bad}, "9002": {"date": _DAY, "name": "Walk"}}}
+    )
+    assert [r[0] for r in conn.execute("SELECT log_id FROM exercises")] == ["9002"]
+    assert "1 entries, 1 skipped with no usable date" in capsys.readouterr().out
+
+
+class TestAnImportedWeightIsNoLongerGoogles:
+    """`google_columns` lists what a sync may withdraw once Google drops it."""
+
+    _SYNCED = {
+        "date": _DAY,
+        "weight_kg": 70.0,
+        "fat_pct": 20.0,
+        "provider": "google",
+        "google_columns": '["fat_pct", "weight_kg"]',
+    }
+
+    def test_it_stays_when_googles_weigh_in_is_deleted(self, import_over):
+        conn = import_over([("weight", self._SYNCED)], {"weight": {_DAY: {"weight_kg": 70.4}}})
+        with patch.object(google_sync.api, "list_google_data_points", return_value=[]):
+            google_sync.sync_weight(conn, date(2026, 3, 1), date(2026, 3, 31))
+        (row,) = db.query_weight(conn, _DAY, _DAY)
+        assert (row["weight_kg"], row["fat_pct"]) == (70.4, None)
+
+    @pytest.mark.parametrize(
+        "entry,left",
+        [
+            ({"weight_kg": 70.4}, {"fat_pct"}),
+            ({"weight_kg": 70.4, "fat_pct": 19.0}, set()),
+            ({"weight_kg": None, "bmi": 22.0}, {"weight_kg", "fat_pct"}),
+        ],
+        ids=["one", "both", "neither"],
+    )
+    def test_only_the_columns_it_writes_leave_the_list(self, import_over, entry, left):
+        conn = import_over([("weight", self._SYNCED)], {"weight": {_DAY: entry}})
+        assert db.google_columns(conn, "weight", _DAY, _DAY) == {_DAY: left}
 
 
 class TestTheImportRecordCarriesNoPath:
