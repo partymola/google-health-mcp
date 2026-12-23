@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.14.0 - 2026-12-23
 
 This release makes syncs, imports and rebuilds more careful with your history. Setup mistakes also get clearer messages. Most of it covers situations you may never have met. The end of these notes has three things to check after upgrading.
 
