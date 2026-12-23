@@ -13,6 +13,7 @@ import pytest
 
 from google_health_mcp import db as db_mod
 from google_health_mcp.config import CACHED_DATA_TYPES
+from google_health_mcp.mcp_instance import mcp
 from google_health_mcp.tools.rhythm_tools import health_get_ecg, health_get_irregular_rhythm
 
 # Fictional: a flat trace nobody could mistake for a real reading.
@@ -159,6 +160,14 @@ class TestTheWaveformStaysBehindItsFlag:
         reading = parsed["ecg"][0]
         assert reading["waveform_samples"] is None
         assert reading["waveform"] is None
+
+
+async def test_the_model_is_told_to_divide_a_sample_by_the_scaling_factor():
+    """Google: millivolts = waveform_sample / millivoltsScalingFactor."""
+    (tool,) = [t for t in await mcp.list_tools() if t.name == "health_get_ecg"]
+    said = " ".join(tool.description.split())
+    assert "Divide a sample by scaling_factor for millivolts" in said
+    assert "ultipl" not in said
 
 
 class TestAnUnreadableStoredValue:

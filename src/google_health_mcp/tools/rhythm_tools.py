@@ -32,8 +32,8 @@ async def health_get_ecg(
         live: If true, re-fetch this window from the API before reading the cache.
         include_waveform: If true, include the raw voltage samples. These are
             thousands of integers per reading - ask for them only to analyse
-            the trace itself. Multiply by scaling_factor for millivolts, and
-            read them at sampling_hz samples per second.
+            the trace itself. Divide a sample by scaling_factor for
+            millivolts, and read them at sampling_hz samples per second.
 
     Returns one entry per reading with classification, avg_bpm, duration_sec,
     sampling_hz, scaling_factor and waveform_samples (null where no trace was
