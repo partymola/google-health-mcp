@@ -11,11 +11,12 @@ query. A user who asked for live did so to escape the cache, so handing them
 the cache anyway - silently - is the one outcome that makes the flag a lie.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
 
+from google_health_mcp import db
 from google_health_mcp.tools import sync_tools
 
 
@@ -120,16 +121,12 @@ class TestSeveralTypesTogether:
     def test_an_ordinary_query_syncs_them_all_when_any_is_stale(
         self, monkeypatch, synced, expected
     ):
-        from datetime import datetime, timedelta
-
-        now = datetime.now().astimezone()
-        when = {"today": now, "yesterday": now - timedelta(days=1)}
-        monkeypatch.setattr(
-            sync_tools.db, "get_db", lambda: type("C", (), {"close": lambda self: None})()
-        )
-        monkeypatch.setattr(
-            sync_tools.db, "get_last_sync_time", lambda conn, t: when.get(synced.get(t))
-        )
+        today = date.today()
+        reached = {"today": today, "yesterday": today - timedelta(days=1)}
+        conn = db.get_db()
+        for data_type, day in synced.items():
+            db.log_sync(conn, data_type, "ok", last_date_attempted=reached[day].isoformat())
+        conn.close()
         ran = []
         monkeypatch.setattr(sync_tools, "run_sync", lambda types: ran.append(types))
         sync_tools.auto_sync_if_stale("food_log", "food_entries")

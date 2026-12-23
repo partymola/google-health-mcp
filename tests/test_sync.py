@@ -347,21 +347,18 @@ class TestAutoSyncOffline:
         mock_run_sync.assert_not_called()
         mock_get_db.assert_not_called()
 
-    @patch("google_health_mcp.tools.sync_tools.db.get_last_sync_time")
-    @patch("google_health_mcp.tools.sync_tools.db.get_db")
     @patch("google_health_mcp.tools.sync_tools.run_sync")
-    def test_runs_when_not_offline(self, mock_run_sync, mock_get_db, mock_last_sync, monkeypatch):
+    def test_runs_when_not_offline(self, mock_run_sync, monkeypatch):
         # Regression guard: the offline early-return must be gated on the flag,
         # not always on. A never-synced (stale) type still triggers a sync.
         monkeypatch.setattr("google_health_mcp.config.OFFLINE_MODE", False)
-        mock_last_sync.return_value = None
         auto_sync_if_stale("heart_rate")
         mock_run_sync.assert_called_once()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no time.tzset")
-def test_a_sync_after_local_midnight_counts_for_the_local_day(tmp_path, monkeypatch):
-    """`synced_at` is UTC and the gate's "today" is local. East of UTC a sync
+def test_a_skip_after_local_midnight_counts_for_the_local_day(tmp_path, monkeypatch):
+    """`synced_at` is UTC and the gate's "today" is local. East of UTC a skip
     made after local midnight falls on the previous UTC date, and compared
     naively every query until UTC catches up re-runs the sync."""
     import time
@@ -383,7 +380,7 @@ def test_a_sync_after_local_midnight_counts_for_the_local_day(tmp_path, monkeypa
         seed = real_get_db(db_path)
         # 01:00 on 11 March locally is still 10 March in UTC.
         seed.execute(
-            "INSERT INTO sync_log (synced_at, data_type, status) VALUES (?, 'sleep', 'ok')",
+            "INSERT INTO sync_log (synced_at, data_type, status) VALUES (?, 'sleep', 'skipped')",
             ("2026-03-10T11:00:00+00:00",),
         )
         seed.commit()
@@ -490,7 +487,7 @@ def test_auto_sync_logs_a_type_rather_than_a_traceback(tmp_path, monkeypatch, ca
     monkeypatch.setattr(sync_tools.db, "get_db", lambda *a, **k: conn)
     monkeypatch.setattr(
         sync_tools.db,
-        "get_last_sync_time",
+        "synced_on",
         MagicMock(side_effect=FileNotFoundError(2, "No such file", "/home/private/cache.db")),
     )
 
@@ -524,7 +521,7 @@ def test_auto_sync_closes_its_connection_even_when_the_lookup_fails(tmp_path, mo
     monkeypatch.setattr(sync_tools.db, "get_db", lambda *a, **k: _WatchedConn())
     monkeypatch.setattr(
         sync_tools.db,
-        "get_last_sync_time",
+        "synced_on",
         MagicMock(side_effect=sqlite3.DatabaseError("malformed database image")),
     )
     monkeypatch.setattr(sync_tools, "run_sync", MagicMock())

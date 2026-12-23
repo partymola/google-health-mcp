@@ -195,7 +195,7 @@ google-health-mcp import         Import exported JSON data files
 
 ## MCP tool reference
 
-Query tools sync on the first query of each day per data type, then read the cache. Types a tool reads together sync together when any of them is due.
+Query tools sync on the first query of each day per data type, then read the cache. A `live` query or a `since` window counts as that day's sync only if it reaches today and starts at least three days before the date your syncs had reached. With a shorter one, the next ordinary query still syncs, so no day is lost. Types a tool reads together sync together when any of them is due.
 
 All query tools except `health_get_devices`, `health_get_lifetime_stats`, `health_get_profile` and `health_get_exercise_route` accept:
 

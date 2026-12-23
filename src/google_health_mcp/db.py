@@ -6,7 +6,7 @@ import sqlite3
 import zlib
 from collections.abc import Sequence
 from contextlib import closing, suppress
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -889,20 +889,24 @@ _DATA_TABLE_MAP: dict[str, str] = {
 }
 
 
-def get_last_sync_time(conn: sqlite3.Connection, data_type: str) -> datetime | None:
-    """Return when a data type last synced, or was skipped for a missing scope.
+def synced_on(conn: sqlite3.Connection, data_type: str, day: date) -> bool:
+    """Whether, during the local `day`, a sync of a type reached it or was skipped.
 
     A skip counts, or each query of a type the grant cannot read re-runs a
-    sync that can only skip it again and adds a row saying so.
+    sync that can only skip it again and adds a row saying so. `synced_at` is
+    stored in UTC, so it is held to the hours that day covers here. The date
+    reached is not enough on its own: a flight west brings it round again.
     """
+    start, end = (
+        datetime(d.year, d.month, d.day).astimezone(timezone.utc).isoformat()
+        for d in (day, day + timedelta(days=1))
+    )
     row = conn.execute(
-        "SELECT MAX(synced_at) AS t FROM sync_log "
-        "WHERE data_type = ? AND status IN ('ok', 'skipped')",
-        (data_type,),
+        "SELECT 1 FROM sync_log WHERE data_type = ? AND synced_at >= ? AND synced_at < ? "
+        "AND (status = 'skipped' OR (status = 'ok' AND last_date_attempted >= ?))",
+        (data_type, start, end, day.isoformat()),
     ).fetchone()
-    if row and row["t"]:
-        return datetime.fromisoformat(row["t"])
-    return None
+    return row is not None
 
 
 def get_last_synced_date(conn: sqlite3.Connection, data_type: str) -> str | None:

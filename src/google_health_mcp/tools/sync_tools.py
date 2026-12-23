@@ -230,7 +230,7 @@ def _compact(conn) -> None:
 
 
 def auto_sync_if_stale(*data_types: str) -> None:
-    """Sync the types if any has never been synced or last synced before today.
+    """Sync the types unless each has had a sync today that reached today.
 
     Several types given together are synced together whenever any is stale,
     so a reply reading a total beside its parts does not get a morning total
@@ -250,16 +250,10 @@ def auto_sync_if_stale(*data_types: str) -> None:
     try:
         conn = db.get_db()
         try:
-            last_syncs = [db.get_last_sync_time(conn, t) for t in data_types]
+            fresh = all(db.synced_on(conn, t, date.today()) for t in data_types)
         finally:
             conn.close()
-
-        # `synced_at` is stored in UTC and "today" is local, so compare in local
-        # time: otherwise, east of UTC, a sync made after local midnight reads
-        # as yesterday's and every query re-syncs until UTC catches up.
-        if all(
-            last is not None and last.astimezone().date() >= date.today() for last in last_syncs
-        ):
+        if fresh:
             return
 
         run_sync(list(data_types))

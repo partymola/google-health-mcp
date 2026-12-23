@@ -4,7 +4,9 @@ Google here holds a night for every date, so any date a sync should have
 fetched and did not is a gap. The clock is fixed and moved by the test.
 """
 
-from datetime import date, timedelta
+import sys
+import time
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -23,6 +25,7 @@ class _Cache:
 
     def __init__(self, monkeypatch):
         self.now = _NOW
+        self.instant = None
         self.windows = []
         self.failure = None
         cache = self
@@ -32,7 +35,14 @@ class _Cache:
             def today(cls):
                 return cache.now
 
+        class LogClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                noon = datetime(cache.now.year, cache.now.month, cache.now.day, 12)
+                return (cache.instant or noon).astimezone(tz)
+
         monkeypatch.setattr(sync_tools, "date", Clock)
+        monkeypatch.setattr(db, "datetime", LogClock)
         monkeypatch.setitem(sync_tools.GOOGLE_SYNC_HANDLERS, "sleep", self._fetch)
 
     def _fetch(self, conn, start, end):
@@ -56,6 +66,11 @@ class _Cache:
 
     def query(self):
         sync_tools.refresh_before_query("sleep", self.now, self.now, live=False)
+
+    def at(self, utc):
+        """Set the clock to an instant, its date being the one in the local zone."""
+        self.instant = datetime.fromisoformat(utc)
+        self.now = self.instant.astimezone().date()
 
     def import_nights(self, first, last):
         conn = db.get_db()
@@ -120,22 +135,6 @@ class TestAnExplicitWindowLeavesNoGap:
         assert cache.sync() == "ok"
         assert cache.missing(ago(40), cache.now) == []
 
-    def test_a_timer_passing_since_after_an_outage(self, cache):
-        """Each run covers a week, so none of them reaches the outage's first days."""
-        cache.now = ago(20)
-        cache.sync()
-        for n in range(3, -1, -1):
-            cache.now = ago(n)
-            cache.sync(since=ago(n + 7).isoformat())
-        assert cache.cursor() == ago(20).isoformat()
-        cache.sync()
-        assert cache.missing(ago(20), _NOW) == []
-
-    def test_a_window_reaching_back_to_the_resume_point_moves_the_cursor(self, cache):
-        cache.log(reached=ago(10))
-        cache.window(ago(13), ago(1))
-        assert cache.cursor() == ago(1).isoformat()
-
     @pytest.mark.parametrize("since,cursor", [(29, _NOW.isoformat()), (28, None)])
     def test_a_first_rebuild_is_held_to_a_first_syncs_thirty_days(self, cache, since, cursor):
         """Counting the day before `since`, which a rebuild fetches too."""
@@ -152,6 +151,22 @@ class TestAnExplicitWindowLeavesNoGap:
         cache.sync(since=(cache.now - timedelta(days=back)).isoformat())
         assert (cache.cursor() == cache.now.isoformat()) == moves
         assert cache.missing(_NOW, cache.now) == []
+
+    def test_a_timer_passing_since_after_an_outage(self, cache):
+        """Each run covers a week, so none of them reaches the outage's first days."""
+        cache.now = ago(20)
+        cache.sync()
+        for n in range(3, -1, -1):
+            cache.now = ago(n)
+            cache.sync(since=ago(n + 7).isoformat())
+        assert cache.cursor() == ago(20).isoformat()
+        cache.sync()
+        assert cache.missing(ago(20), _NOW) == []
+
+    def test_a_window_reaching_back_to_the_resume_point_moves_the_cursor(self, cache):
+        cache.log(reached=ago(10))
+        cache.window(ago(13), ago(1))
+        assert cache.cursor() == ago(1).isoformat()
 
     def test_a_window_starting_a_day_after_the_resume_point_does_not(self, cache):
         cache.log(reached=ago(10))
@@ -210,6 +225,83 @@ class TestAnImportedHistory:
         cache.import_nights(ago(5), ago(1))
         cache.sync()
         assert cache.windows == [(ago(23), _NOW)]
+
+
+class TestTheOnceADayGate:
+    def test_a_live_query_over_an_old_window_does_not_count(self, cache):
+        cache.log(reached=ago(1))
+        cache.live(ago(50), ago(45))
+        cache.query()
+        assert cache.windows[1:] == [(ago(4), _NOW)]
+
+    def test_a_live_query_on_an_empty_cache_does_not_count(self, cache):
+        cache.live(ago(6), _NOW)
+        cache.query()
+        assert cache.missing(ago(30), _NOW) == []
+
+    def test_a_sync_that_reached_today_does(self, cache):
+        cache.sync()
+        cache.query()
+        assert len(cache.windows) == 1
+
+    @pytest.mark.parametrize("skipped,days_later", [("sleep", 2), ("hrv", 0)])
+    def test_an_old_skip_or_another_types_does_not_count(self, cache, skipped, days_later):
+        conn = db.get_db()
+        db.log_sync(conn, skipped, "skipped")
+        conn.close()
+        cache.now += timedelta(days=days_later)
+        cache.query()
+        assert len(cache.windows) == 1
+
+    @pytest.mark.parametrize("status", ["ok", "skipped"])
+    def test_a_clock_once_wrong_still_lets_each_day_sync_once(self, cache, status):
+        """The row it left is stamped, and may reach, years ahead."""
+        cache.now = _NOW + timedelta(days=900)
+        cache.log(status, reached=cache.now if status == "ok" else None)
+        for day in (_NOW, _NOW + timedelta(days=1)):
+            cache.now = day
+            cache.query()
+            cache.query()
+        assert [end for _, end in cache.windows] == [_NOW, _NOW + timedelta(days=1)]
+
+    def test_a_row_stamped_tomorrow_is_not_todays(self, cache):
+        cache.now += timedelta(days=1)
+        cache.log("skipped")
+        cache.now = _NOW
+        cache.query()
+        assert len(cache.windows) == 1
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no time.tzset")
+    @pytest.mark.parametrize(
+        "synced,queried,syncs",
+        [
+            # 09:00 on 1 April in Tokyo, then 11:00 on 1 April in Los Angeles.
+            ("2026-04-01T00:00:00+00:00", "2026-04-01T18:00:00+00:00", 2),
+            # 08:00 on 2 April in Tokyo, then 18:00 on 1 April, two hours later.
+            ("2026-04-01T23:00:00+00:00", "2026-04-02T01:00:00+00:00", 1),
+        ],
+        ids=["a-day-later", "two-hours-later"],
+    )
+    def test_a_flight_west_does_not_lengthen_the_day(
+        self, cache, monkeypatch, synced, queried, syncs
+    ):
+        """The date a sync reached can come round again after it."""
+        try:
+            for zone, instant in (("JST-9", synced), ("PDT7", queried)):
+                monkeypatch.setenv("TZ", zone)
+                time.tzset()
+                cache.at(instant)
+                cache.query()
+            assert len(cache.windows) == syncs
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+    def test_a_live_query_that_reached_today_from_the_resume_point_does(self, cache):
+        cache.log(reached=ago(1))
+        cache.live(ago(6), _NOW)
+        cache.query()
+        assert len(cache.windows) == 1
 
 
 def test_a_cursor_in_the_future_does_not_hide_the_real_one(cache):

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the Google Health API is not enabled in your Google Cloud project, the error says so and gives the page to enable it on. It used to say to run `google-health-mcp auth`, which cannot fix it. The sync records it as an error rather than an authorisation failure, so `doctor` grades it as a warning.
 - Asking for live data of a type your authorisation does not cover names the missing permission and the command that grants it. It said only "failed: skipped".
 - A `live=True` query, a `sync --since` or an applied rebuild no longer makes the next sync skip days that nobody fetched. If you had not synced for a while, the days between your last sync and that window were left out for good, with no error. On a new cache it also stopped the first sync from fetching its 30 days. This release does not find a gap an earlier one left: if a stretch of days is missing, run `google-health-mcp sync --since <date>` with the first missing date.
+- A `live=True` query or a `sync --since` over old dates no longer counts as that day's sync. The next ordinary query still fetches the latest data.
 
 ### Security
 
