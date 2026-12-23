@@ -304,6 +304,100 @@ class TestTheOnceADayGate:
         assert len(cache.windows) == 1
 
 
+class TestRoutesCutShortByARateLimit:
+    """Google lists the newest workout first, and allows four exports a run."""
+
+    @pytest.fixture
+    def sync(self, cache, monkeypatch):
+        days = [ago(n) for n in range(1, 30, 2)]
+        exports = []
+
+        def listed(data_type, start, end, view="list"):
+            return [_workout(day) for day in days if start <= day < end]
+
+        def export(name):
+            exports.append(name)
+            if len(exports) % 5 == 0:
+                raise api.HealthRateLimitError(60)
+            return "<tcx/>"
+
+        monkeypatch.setattr(google_sync.api, "list_google_data_points", listed)
+        monkeypatch.setattr(google_sync.api, "export_exercise_tcx", export)
+
+        def run():
+            result = sync_tools.run_sync(["exercise_routes"])
+            return result["exercise_routes"]["status"]
+
+        run.names = {_workout(day)["name"] for day in days}
+        return run
+
+    @staticmethod
+    def _held():
+        conn = db.get_db()
+        try:
+            return db.route_ids(conn)
+        finally:
+            conn.close()
+
+    def test_every_route_arrives_in_the_end(self, sync):
+        assert [sync() for _ in range(4)] == ["rate_limited"] * 3 + ["ok"]
+        assert self._held() == sync.names
+
+    def test_a_cursor_from_before_the_break_loses_none_either(self, sync):
+        conn = db.get_db()
+        reached = ago(29).isoformat()
+        db.log_sync(conn, "exercise_routes", "ok", last_date_attempted=reached)
+        conn.close()
+        assert [sync() for _ in range(4)] == ["rate_limited"] * 3 + ["ok"]
+        assert self._held() == sync.names
+
+    def test_the_newest_routes_alone_do_not_hide_the_older_ones(self, sync):
+        """What a release that saved the newest first left behind."""
+        conn = db.get_db()
+        for day in (ago(1), ago(3)):
+            db.save_exercise_route(
+                conn, {"log_id": _workout(day)["name"], "date": day.isoformat(), "tcx": "<tcx/>"}
+            )
+        conn.commit()
+        db.log_sync(conn, "exercise_routes", "partial", notes="rate limited")
+        conn.close()
+        assert [sync() for _ in range(4)] == ["rate_limited"] * 3 + ["ok"]
+        assert self._held() == sync.names
+
+    def test_a_longer_first_fetch_cut_short_carries_on_where_it_stopped(self, cache, monkeypatch):
+        """The run after it may not ask for as many days."""
+        days = [ago(n) for n in (10, 40, 60, 80)]
+        allowed = [_workout(ago(80))["name"]]
+
+        def export(name):
+            if name not in allowed:
+                raise api.HealthRateLimitError(60)
+            return "<tcx/>"
+
+        monkeypatch.setattr(
+            google_sync.api,
+            "list_google_data_points",
+            lambda t, start, end: [_workout(day) for day in days if start <= day < end],
+        )
+        monkeypatch.setattr(google_sync.api, "export_exercise_tcx", export)
+        sync_tools.run_sync(["exercise_routes"], days=90)
+        allowed.extend(_workout(day)["name"] for day in days)
+        sync_tools.run_sync(["exercise_routes"])
+        assert self._held() == set(allowed)
+
+
+def _workout(day):
+    # Numbered so that the oldest sorts last by name.
+    number = (date.max - day).days
+    return {
+        "name": f"users/me/dataTypes/exercise/dataPoints/{number}",
+        "exercise": {
+            "exerciseMetadata": {"hasGps": True},
+            "interval": {"startTime": f"{day}T09:00:00Z", "startUtcOffset": "0s"},
+        },
+    }
+
+
 def test_a_cursor_in_the_future_does_not_hide_the_real_one(cache):
     """What a sync run under a wrong clock leaves behind, and an outage after it."""
     cache.log(reached=ago(20))

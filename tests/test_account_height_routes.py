@@ -7,6 +7,8 @@ Nothing here computes a value from them.
 """
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -56,6 +58,13 @@ def _run(handler, tmp_db, **patches):
         count = handler(tmp_db, date(2026, 3, 1), date(2026, 3, 31))
     tmp_db.commit()
     return count
+
+
+def _write_from_another_connection(conn):
+    """Raises "database is locked" if `conn` holds a write transaction open."""
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    with closing(sqlite3.connect(path, timeout=0)) as other:
+        db_mod.log_sync(other, "sleep", "ok")
 
 
 class TestTheAccountRecords:
@@ -364,6 +373,22 @@ class TestExerciseRoutes:
             export_exercise_tcx=lambda name: exported.append(name) or _TCX,
         )
         assert exported == []
+
+    def test_another_connection_can_write_during_an_export(self, tmp_db):
+        """An export can take as long as a request may, and another sync that
+        waits past SQLite's timeout fails with the database locked."""
+
+        def export(name):
+            _write_from_another_connection(tmp_db)
+            return _TCX
+
+        count = _run(
+            google_sync.sync_exercise_routes,
+            tmp_db,
+            list_google_data_points=lambda *a: [_exercise("ex/1", True), _exercise("ex/2", True)],
+            export_exercise_tcx=export,
+        )
+        assert count == 2
 
     def test_an_unknown_route_reads_as_none(self, tmp_db):
         assert db_mod.query_exercise_route(tmp_db, "ex/none") is None

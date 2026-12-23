@@ -1414,11 +1414,14 @@ def sync_exercise_routes(conn, start, end) -> int:
     inside its window. No answer, a token refresh answered 200 with no token,
     a refusal or a rate limit fails the type, since each says the next export
     is likely to fare the same.
+
+    Exported oldest first and committed one at a time: a run cut short leaves
+    only newer days to fetch, and no export waits on the network inside a
+    write transaction, which would lock every other sync out.
     """
     held = db.route_ids(conn)
     covered = _days_another_provider_recorded(conn)
-    failed = 0
-    count = 0
+    wanted = []
     for point in api.list_google_data_points("exercise", *_window(start, end)):
         payload = point.get("exercise")
         identifier = point.get("name")
@@ -1431,6 +1434,10 @@ def sync_exercise_routes(conn, start, end) -> int:
         day = _local_date(interval.get("startTime"), interval.get("startUtcOffset"))
         if day is None or day in covered:
             continue
+        wanted.append((day, identifier))
+    failed = 0
+    count = 0
+    for day, identifier in sorted(wanted):
         try:
             tcx = api.export_exercise_tcx(identifier)
         except api.HealthNetworkError:
@@ -1441,8 +1448,8 @@ def sync_exercise_routes(conn, start, end) -> int:
         db.save_exercise_route(
             conn, {"log_id": identifier, "date": day, "tcx": tcx, "provider": PROVIDER}
         )
+        conn.commit()
         count += 1
-    conn.commit()
     if failed:
         logger.info("%d route export(s) failed and were not stored", failed)
     return count
