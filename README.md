@@ -284,6 +284,8 @@ The console also offers `reproductive_health.readonly`, `logged_symptoms.readonl
 | `GOOGLE_HEALTH_MCP_DB_PATH` | `~/.local/share/google-health-mcp/google_health.db` | SQLite cache |
 | `GOOGLE_HEALTH_MCP_OFFLINE` | unset | If truthy (`1`, `true`, `yes`, `on`), run as a cache-only reader |
 
+A leading `~` in either path is your home directory.
+
 ### Offline / cache-only mode
 
 By default the server syncs on demand, so no cron job is needed. Set `GOOGLE_HEALTH_MCP_OFFLINE=1` to run as a pure reader instead:

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `google-health-mcp import` after a sync no longer clears figures from Google that your files do not carry. A field that is missing or null in a file now leaves the stored value alone.
 - An import no longer adds a second copy of a workout on a day that already holds workouts from Google. It skips those and says how many. Copies added by an earlier import stay.
 - A weight or body-fat figure you import over one from Google stays when you later delete the weigh-in in the app.
+- A leading `~` in `GOOGLE_HEALTH_MCP_CONFIG_DIR` or `GOOGLE_HEALTH_MCP_DB_PATH` now means your home directory. An MCP client passes it as typed, so the server looked in a folder called `~` where it was started, and made its cache there. If you set one of these with a `~`, look for that folder: anything in it can be moved to the path you meant.
 
 ## 1.13.1 - 2026-12-22
 

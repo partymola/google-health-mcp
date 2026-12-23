@@ -8,9 +8,12 @@ from pathlib import Path
 _DEFAULT_CONFIG_DIR = Path.home() / ".config" / "google-health-mcp"
 _DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "google-health-mcp" / "google_health.db"
 
-# Config and data paths (overridable via environment variables)
-CONFIG_DIR = Path(os.environ.get("GOOGLE_HEALTH_MCP_CONFIG_DIR", _DEFAULT_CONFIG_DIR))
-DB_PATH = Path(os.environ.get("GOOGLE_HEALTH_MCP_DB_PATH", _DEFAULT_DB_PATH))
+# Config and data paths (overridable via environment variables). Expanded by
+# os.path rather than Path, which raises on a `~name` it cannot resolve.
+CONFIG_DIR = Path(
+    os.path.expanduser(os.environ.get("GOOGLE_HEALTH_MCP_CONFIG_DIR", _DEFAULT_CONFIG_DIR))
+)
+DB_PATH = Path(os.path.expanduser(os.environ.get("GOOGLE_HEALTH_MCP_DB_PATH", _DEFAULT_DB_PATH)))
 
 # Offline / cache-only mode: when truthy, the server needs no credentials and
 # makes no live API calls - it serves the local SQLite cache only. Useful for

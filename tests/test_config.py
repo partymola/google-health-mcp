@@ -236,6 +236,40 @@ class TestConfigOverrides:
             importlib.reload(google_health_mcp.config)
 
 
+class TestAHomeRelativePath:
+    """An MCP client's config passes `~` as typed, with no shell to expand it."""
+
+    @pytest.fixture
+    def resolved(self, tmp_path, monkeypatch):
+        import importlib
+
+        # Both, because Windows reads USERPROFILE and POSIX reads HOME.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+        def read(variable, value):
+            monkeypatch.setenv(variable, value)
+            return importlib.reload(config)
+
+        yield read
+        monkeypatch.undo()
+        importlib.reload(config)
+
+    def test_the_config_directory_is_expanded(self, resolved, tmp_path):
+        read = resolved("GOOGLE_HEALTH_MCP_CONFIG_DIR", "~/health/config")
+        assert read.CONFIG_DIR == tmp_path / "health" / "config"
+        assert read.GOOGLE_TOKENS_PATH.parent == read.CONFIG_DIR
+
+    def test_the_database_path_is_expanded(self, resolved, tmp_path):
+        read = resolved("GOOGLE_HEALTH_MCP_DB_PATH", "~/health/cache.db")
+        assert read.DB_PATH == tmp_path / "health" / "cache.db"
+
+    def test_a_home_that_does_not_exist_is_left_as_written(self, resolved):
+        """Raising here would stop every command at import, `doctor` included."""
+        read = resolved("GOOGLE_HEALTH_MCP_DB_PATH", "~no-such-user-here/cache.db")
+        assert read.DB_PATH.name == "cache.db"
+
+
 class TestOfflineMode:
     """Test GOOGLE_HEALTH_MCP_OFFLINE parsing."""
 
