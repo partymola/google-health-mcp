@@ -335,9 +335,12 @@ class TestWriteMode:
             with patch.dict(os.environ, {"GOOGLE_HEALTH_MCP_WRITE": val}):
                 importlib.reload(google_health_mcp.config)
                 assert google_health_mcp.config.WRITE_ENABLED is True, val
-                scopes = set(google_health_mcp.config.GOOGLE_SCOPES.split())
+                scopes = set(google_health_mcp.config.requested_scopes().split())
                 write_scopes = {s for s in scopes if s.endswith(".writeonly")}
                 assert write_scopes == expected_write
+                # The constant stays the read scopes whatever the environment.
+                constant = google_health_mcp.config.GOOGLE_SCOPES.split()
+                assert all(s.endswith(".readonly") for s in constant), val
         importlib.reload(google_health_mcp.config)
 
     def test_write_falsy_values(self):

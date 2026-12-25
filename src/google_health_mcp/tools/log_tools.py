@@ -58,8 +58,26 @@ MAX_FOOD_AMOUNT = 5_000
 #: Longest search query accepted.
 MAX_QUERY_LENGTH = 100
 
-_CACHE_NOTE = (
-    "Local cache was not modified; query with live=True to see the change before the next sync."
+_CACHE_NOTE = "The local cache was not changed, and a sync fetches only the last few days."
+
+
+def _see_food_note(day: str) -> str:
+    return (
+        f"{_CACHE_NOTE} To see this entry, call health_get_food_log with start_date and "
+        f"end_date {day}, include_entries=True and live=True."
+    )
+
+
+def _see_workout_note(day: str) -> str:
+    return (
+        f"{_CACHE_NOTE} To see this workout, call health_get_exercises with start_date and "
+        f"end_date {day} and live=True."
+    )
+
+
+_DELETE_NOTE = (
+    f"{_CACHE_NOTE} A live=True read over the entry's date shows it gone "
+    "(health_get_food_log also needs include_entries=True)."
 )
 
 
@@ -163,9 +181,9 @@ async def health_search_foods(query: str) -> str:
 
     This is always a live API call (the food catalog is not cached locally).
     Google matches words case-insensitively and partially ("oat" finds
-    "oats"), and returns up to 10 matches across locales; use specific
-    product or brand terms if results are broad. Results whose name and brand
-    share no word with the query are dropped.
+    "oats"), and returns up to 10 foods across locales; use specific product
+    or brand terms if results are broad. A query that matches nothing can
+    still return unrelated foods, so check each name before logging one.
 
     Args:
         query: Food name or brand to search for (e.g. "chicken breast",
@@ -234,8 +252,8 @@ async def health_log_food(
 
     Returns data_type, entry_id (short ID, suitable for
     `health_delete_logged_entry`), date, food_id, food_name, serving, the
-    computed nutrition values Google returned, and a note about cache
-    visibility.
+    computed nutrition values Google returned, and a note naming the exact
+    read that shows the entry.
     """
     if not isinstance(food_id, str) or not _ENTRY_ID.fullmatch(food_id):
         raise InvalidEntryError(
@@ -268,7 +286,12 @@ async def health_log_food(
         )
     servings = catalog_food.get("servings") or []
     serving_by_id = {s["unit_id"]: s for s in servings if isinstance(s, dict) and "unit_id" in s}
-    if serving_by_id and unit_id not in serving_by_id:
+    if not serving_by_id:
+        raise InvalidEntryError(
+            "This catalog food lists no serving units, so no unit_id can be checked "
+            "and it cannot be logged. Choose another food from health_search_foods."
+        )
+    if unit_id not in serving_by_id:
         valid_desc = ", ".join(
             f"{uid} ({s['unit']})" if s.get("unit") else uid for uid, s in serving_by_id.items()
         )
@@ -334,7 +357,7 @@ async def health_log_food(
         fat_g = api._clean_number(fat.get("grams"))
         if fat_g is not None:
             result["fat_g"] = fat_g
-    result["note"] = _CACHE_NOTE
+    result["note"] = _see_food_note(result["date"])
     return format_response(result)
 
 
@@ -369,7 +392,8 @@ async def health_log_workout(
         notes: Optional free-form notes for the workout.
 
     Returns data_type, entry_id (short ID, suitable for
-    `health_delete_logged_entry`), date, and a note about cache visibility.
+    `health_delete_logged_entry`), date, and a note naming the exact read that
+    shows the workout.
     """
     if not isinstance(exercise_type, str) or not exercise_type.strip():
         raise InvalidEntryError("exercise_type must be a non-empty string.")
@@ -430,7 +454,7 @@ async def health_log_workout(
             "data_type": "exercise",
             "entry_id": entry_id,
             "date": start_dt.date().isoformat(),
-            "note": _CACHE_NOTE,
+            "note": _see_workout_note(start_dt.date().isoformat()),
         }
     )
 
@@ -454,8 +478,10 @@ async def health_delete_logged_entry(
             `health_get_exercises` (not their `log_id`, which is a full
             resource name).
 
-    Returns data_type, entry_id, deleted=True, and a note about cache
-    visibility.
+    Returns data_type, entry_id, deleted=True and a note, only when Google's
+    answer lists the entry as deleted. An entry that is gone already, or was
+    never this app's, is refused as not found; any other answer is reported
+    as an unknown result.
     """
     if data_type not in _WRITABLE_DATA_TYPES:
         raise InvalidEntryError(
@@ -476,7 +502,7 @@ async def health_delete_logged_entry(
             "data_type": data_type,
             "entry_id": entry_id,
             "deleted": True,
-            "note": _CACHE_NOTE,
+            "note": _DELETE_NOTE,
         }
     )
 

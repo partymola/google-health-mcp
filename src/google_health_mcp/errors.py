@@ -81,3 +81,12 @@ class RejectedEntry(GoogleHealthError):
 
 class InvalidEntryError(GoogleHealthError, ValueError):
     """A write tool argument failed validation before any API call."""
+
+
+class EntryNotFound(GoogleHealthError):
+    """A delete Google answered without deleting the entry asked for.
+
+    Measured: a delete of an id this client never created, or one already
+    deleted, is answered `{"done": true}` with no `response`, where a real
+    delete lists the deleted point. That answer is not a success.
+    """

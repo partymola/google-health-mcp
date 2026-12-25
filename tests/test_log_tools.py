@@ -3,6 +3,7 @@
 All fixtures use fictional data and fixed past dates (2026-03-10 / 2026-03-15).
 """
 
+import contextlib
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from google_health_mcp import api, auth, config, doctor, helpers
 from google_health_mcp.errors import (
+    EntryNotFound,
     InvalidDateError,
     InvalidEntryError,
     RejectedEntry,
@@ -77,14 +79,47 @@ def _fake_http_error(code: int, body: dict | str = "") -> urllib.error.HTTPError
     )
 
 
-#: The fixed "now" every write test runs at: a few days after the fixture dates,
-#: so the 30-day lookback and the no-future rule both have room either side.
-_NOW = datetime(2026, 3, 15, 12, 0, tzinfo=timezone(timedelta(hours=1)))
+#: The fixed "now" every write test runs at: noon local time a few days after
+#: the fixture dates, so the 30-day lookback and the no-future rule both have
+#: room either side. Local, because the timestamps the tests send are local:
+#: a fixed-offset "now" puts "12:06" in the past east of it and "07:00 the day
+#: before" in the future west of it.
+def _local_noon() -> datetime:
+    return datetime(2026, 3, 15, 12, 0).astimezone()
+
+
+_NOW = _local_noon()
 
 
 @pytest.fixture(autouse=True)
 def _fixed_clock(monkeypatch):
-    monkeypatch.setattr(log_tools, "_now_local", lambda: _NOW)
+    # Resolved at call time, so a test that changes the zone gets its noon.
+    monkeypatch.setattr(log_tools, "_now_local", _local_noon)
+
+
+def _uncertain(outcome: str) -> str:
+    """The unknown-result warning, written out so a change to it fails here."""
+    return (
+        f"The entry may or may not have been {outcome}. Before trying again, check with "
+        "live=True over the entry's date (health_get_food_log also needs include_entries=True)."
+    )
+
+
+def _deleted_reply(data_type: str, entry_id: str, uid: str = "4242") -> dict:
+    """The measured shape of a delete Google carried out (2026-12-24)."""
+    return {
+        "done": True,
+        "response": {
+            "@type": "type.googleapis.com/google.devicesandservices.health.v4."
+            "BatchDeleteDataPointsResponse",
+            "dataPoints": [
+                {
+                    "name": f"users/{uid}/dataTypes/{data_type}/dataPoints/{entry_id}",
+                    "dataSource": {"recordingMethod": "MANUAL"},
+                }
+            ],
+        },
+    }
 
 
 @pytest.fixture
@@ -249,17 +284,57 @@ class TestGoogleWriteClient:
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-        with pytest.raises(api.HealthAPIError, match="did not complete"):
+        with pytest.raises(api.HealthAPIError) as exc_info:
             api.create_google_data_point("exercise", {"exercise": {}})
+        assert str(exc_info.value) == (
+            f"Google did not confirm the exercise create. {_uncertain('recorded')}"
+        )
 
-    def test_batch_delete_rebuilds_me_path_and_accepts_empty_response(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            (b"not json", f"Google returned an unreadable response. {_uncertain('recorded')}"),
+            (b"[1, 2]", f"Google returned an unexpected response shape. {_uncertain('recorded')}"),
+            (
+                json.dumps({"done": True}).encode(),
+                "Google's reply to the exercise create carried no usable entry id. "
+                + _uncertain("recorded"),
+            ),
+            (
+                json.dumps({"done": True, "response": {"name": "nonsense"}}).encode(),
+                "Google's reply to the exercise create carried no usable entry id. "
+                + _uncertain("recorded"),
+            ),
+            (
+                json.dumps(
+                    {"response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}}
+                ).encode(),
+                f"Google did not confirm the exercise create. {_uncertain('recorded')}",
+            ),
+        ],
+    )
+    def test_a_200_that_does_not_confirm_a_create_may_have_saved_it(
+        self, monkeypatch, raw, expected
+    ):
+        """The model must not log again an entry Google may already hold."""
+        _write_creds()
+        resp = MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=30: resp)
+        with pytest.raises(api.HealthAPIError) as exc_info:
+            api.create_google_data_point("exercise", {"exercise": {}})
+        assert str(exc_info.value) == expected
+
+    def test_batch_delete_rebuilds_me_path_and_reads_the_measured_reply(self, monkeypatch):
         _write_creds()
         captured = {}
 
         def fake_urlopen(req, timeout=30):
             captured["url"] = req.full_url
             captured["body"] = json.loads(req.data.decode())
-            return _fake_http_response({"done": True})
+            return _fake_http_response(_deleted_reply("exercise", "ex-99"))
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
@@ -731,7 +806,7 @@ class TestDeleteLoggedEntryTool:
         def fake_urlopen(req, timeout=30):
             captured["url"] = req.full_url
             captured["body"] = json.loads(req.data.decode())
-            return _fake_http_response({"done": True})
+            return _fake_http_response(_deleted_reply(data_type, "abc-123"))
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
@@ -1166,18 +1241,15 @@ class TestAFailedDeleteIsNeverASuccess:
             (_fake_http_error(400, _SENTINEL_BODY), None),
             (
                 _fake_http_error(500, _SENTINEL_BODY),
-                "API error 500 for exercise batchDelete. The entry may or may not have been "
-                "deleted; check with live=True before trying again.",
+                f"API error 500 for exercise batchDelete. {_uncertain('deleted')}",
             ),
             (
                 _fake_http_error(504, _SENTINEL_BODY),
-                "Google timed out serving the request. The entry may or may not have been "
-                "deleted; check with live=True before trying again.",
+                f"Google timed out serving the request. {_uncertain('deleted')}",
             ),
             (
                 urllib.error.URLError("SENTINEL-7f3a"),
-                "Network error. Check your connection. The entry may or may not have been "
-                "deleted; check with live=True before trying again.",
+                f"Network error. Check your connection. {_uncertain('deleted')}",
             ),
             (
                 {"done": True, "error": _SENTINEL_BODY["error"]},
@@ -1185,8 +1257,29 @@ class TestAFailedDeleteIsNeverASuccess:
             ),
             (
                 {"done": False, "name": "operations/SENTINEL-7f3a"},
-                "Operation did not complete immediately for exercise batchDelete. "
-                "Check with live=True before trying again.",
+                f"Google did not confirm the exercise batchDelete. {_uncertain('deleted')}",
+            ),
+            # The maintainer's two: neither is a confirmation.
+            ({}, f"Google did not confirm the exercise batchDelete. {_uncertain('deleted')}"),
+            (
+                {"response": _deleted_reply("exercise", "w")["response"]},
+                f"Google did not confirm the exercise batchDelete. {_uncertain('deleted')}",
+            ),
+            # Done, but the reply lists some other point, or none readable.
+            (
+                _deleted_reply("exercise", "other-SENTINEL"),
+                f"Google's reply to exercise batchDelete did not list the entry. "
+                f"{_uncertain('deleted')}",
+            ),
+            (
+                {"done": True, "response": {"dataPoints": "SENTINEL"}},
+                "Google returned an unexpected response shape for exercise batchDelete. "
+                + _uncertain("deleted"),
+            ),
+            (
+                {"done": True, "response": "SENTINEL"},
+                "Google returned an unexpected response shape for exercise batchDelete. "
+                + _uncertain("deleted"),
             ),
         ],
     )
@@ -1234,8 +1327,20 @@ class TestAFailedDeleteIsNeverASuccess:
                 exercise_type="RUNNING", start="2026-03-10 07:00", duration_minutes=30
             )
         assert str(exc_info.value.__cause__) == (
-            "API error 500 for exercise create. The entry may or may not have been "
-            "recorded; check with live=True before trying again."
+            f"API error 500 for exercise create. {_uncertain('recorded')}"
+        )
+
+    async def test_a_delete_of_an_entry_that_is_gone_is_not_found(self, monkeypatch):
+        """Measured: Google answers a second delete of the same id with a bare done."""
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting([], {"done": True}))
+        with pytest.raises(ToolError) as exc_info:
+            await log_tools.health_delete_logged_entry(data_type="exercise", entry_id="w")
+        assert isinstance(exc_info.value.__cause__, EntryNotFound)
+        assert str(exc_info.value.__cause__) == (
+            "Google deleted nothing for exercise batchDelete: no entry with that entry_id "
+            "that this app created exists. It may already have been deleted."
         )
 
 
@@ -1259,8 +1364,8 @@ class TestTheSearchFilter:
             await log_tools.health_search_foods(query="o" * 101)
         assert isinstance(exc_info.value.__cause__, InvalidEntryError)
 
-    async def test_unrelated_results_are_dropped(self, monkeypatch):
-        """Measured: a term that matches nothing can still be answered with other foods."""
+    async def test_every_food_google_sends_is_passed_on(self, monkeypatch):
+        """No word match of our own: it would drop "Jamón" for "jamon"."""
         _write_creds(scope=_READ_SCOPES)
         monkeypatch.setattr(
             urllib.request,
@@ -1268,26 +1373,47 @@ class TestTheSearchFilter:
             lambda req, timeout=30: _fake_http_response(
                 {
                     "dataPoints": [
-                        _fake_catalog_food_point("1", "Fictional Oats"),
+                        _fake_catalog_food_point("1", "Jamón Fictional"),
                         _fake_catalog_food_point("2", "Fictional Plum Jam"),
                     ]
                 }
             ),
         )
-        reply = json.loads(await log_tools.health_search_foods(query="oats"))
-        assert [f["food_id"] for f in reply["foods"]] == ["1"]
+        reply = json.loads(await log_tools.health_search_foods(query="jamon"))
+        assert [f["food_id"] for f in reply["foods"]] == ["1", "2"]
 
-    async def test_a_match_on_brand_alone_is_kept(self, monkeypatch):
+    async def test_an_empty_page_with_a_token_is_not_an_empty_answer(self, monkeypatch):
         _write_creds(scope=_READ_SCOPES)
+        calls = []
+        pages = [
+            {"dataPoints": [], "nextPageToken": "t1"},
+            {"nextPageToken": "t2"},
+            {"dataPoints": [_fake_catalog_food_point("9", "Fictional Oats")]},
+        ]
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            return _fake_http_response(pages[len(calls) - 1])
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        reply = json.loads(await log_tools.health_search_foods(query="oats"))
+        assert [f["food_id"] for f in reply["foods"]] == ["9"]
+        assert "pageToken" not in calls[0]
+        assert "pageToken=t1" in calls[1] and "pageToken=t2" in calls[2]
+        # The token is replayed with the same filter, as Google requires.
+        assert all("filter=food.display_name+%3D+%22oats%22" in u for u in calls)
+
+    async def test_the_page_walk_is_bounded(self, monkeypatch):
+        _write_creds(scope=_READ_SCOPES)
+        calls = []
         monkeypatch.setattr(
             urllib.request,
             "urlopen",
-            lambda req, timeout=30: _fake_http_response(
-                {"dataPoints": [_fake_catalog_food_point("1", "Fictional Granola")]}
-            ),
+            _urlopen_counting(calls, {"dataPoints": [], "nextPageToken": "again"}),
         )
-        reply = json.loads(await log_tools.health_search_foods(query="example mills"))
-        assert reply["count"] == 1
+        reply = json.loads(await log_tools.health_search_foods(query="oats"))
+        assert reply["count"] == 0
+        assert len(calls) == api.SEARCH_MAX_PAGES
 
     async def test_a_refused_filter_says_so_and_nothing_more(self, monkeypatch):
         _write_creds(scope=_READ_SCOPES)
@@ -1421,3 +1547,142 @@ class TestWhatTheMutationRunFound:
         assert public["access_level"] == "public"
         assert api._normalize_food_point({"name": point["name"]}) is None
         assert api._normalize_food_point({"food": food}) is None
+
+
+@contextlib.contextmanager
+def _in_zone(name: str):
+    """Run in a named zone, restoring the process zone afterwards."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+class TestEveryOffsetIsSentAsItIs:
+    """West of UTC the offset is negative and the UTC date can be the next day."""
+
+    @pytest.mark.parametrize(
+        "zone,start,start_utc,end_utc,offset",
+        [
+            # POSIX sign: Etc/GMT+8 is UTC-8.
+            (
+                "Etc/GMT+8",
+                "2026-03-10 23:30",
+                "2026-03-11T07:30:00Z",
+                "2026-03-11T08:30:00Z",
+                "-28800s",
+            ),
+            (
+                "Asia/Kolkata",
+                "2026-03-10 10:00",
+                "2026-03-10T04:30:00Z",
+                "2026-03-10T05:30:00Z",
+                "19800s",
+            ),
+            (
+                "Etc/GMT-1",
+                "2026-03-10 00:30",
+                "2026-03-09T23:30:00Z",
+                "2026-03-10T00:30:00Z",
+                "3600s",
+            ),
+        ],
+    )
+    async def test_a_workout_in_each_zone(
+        self, monkeypatch, zone, start, start_utc, end_utc, offset
+    ):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            _urlopen_counting(
+                calls,
+                {"done": True, "response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}},
+            ),
+        )
+        with _in_zone(zone):
+            reply = json.loads(
+                await log_tools.health_log_workout(
+                    exercise_type="RUNNING", start=start, duration_minutes=60
+                )
+            )
+        ((_, body),) = calls
+        assert body["exercise"]["interval"] == {
+            "startTime": start_utc,
+            "startUtcOffset": offset,
+            "endTime": end_utc,
+            "endUtcOffset": offset,
+        }
+        # The date is the local one, which is what the read tools file it under.
+        assert reply["date"] == start[:10]
+        assert reply["note"] == (
+            "The local cache was not changed, and a sync fetches only the last few days. "
+            f"To see this workout, call health_get_exercises with start_date and end_date "
+            f"{start[:10]} and live=True."
+        )
+
+
+class TestTheMaintainersSecondReview:
+    """Gaps found in review after the mutation run."""
+
+    async def test_one_and_a_half_servings_are_sent_as_one_and_a_half(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            if "/dataTypes/food/dataPoints/7001" in req.full_url:
+                return _fake_http_response(_fake_catalog_food_point("7001"))
+            calls.append(json.loads(req.data.decode()))
+            return _fake_http_response(
+                {"done": True, "response": {"name": "users/1/dataTypes/nutrition-log/dataPoints/f"}}
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        reply = json.loads(
+            await log_tools.health_log_food(
+                food_id="7001", amount=1.5, unit_id="304", time="2026-03-10 08:00"
+            )
+        )
+        (body,) = calls
+        assert body["nutritionLog"]["serving"]["amount"] == 1.5
+        assert reply["serving"]["amount"] == 1.5
+        assert reply["note"] == (
+            "The local cache was not changed, and a sync fetches only the last few days. "
+            "To see this entry, call health_get_food_log with start_date and end_date "
+            "2026-03-10, include_entries=True and live=True."
+        )
+
+    async def test_a_food_with_no_serving_units_is_refused(self, monkeypatch):
+        """With nothing to check unit_id against, any unit would have passed."""
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        point = _fake_catalog_food_point("7001")
+        del point["food"]["servings"]
+        del point["food"]["defaultServing"]
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            return _fake_http_response(point)
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        with pytest.raises(ToolError, match="lists no serving units") as exc_info:
+            await log_tools.health_log_food(food_id="7001", amount=1, unit_id="999")
+        assert isinstance(exc_info.value.__cause__, InvalidEntryError)
+        assert len(calls) == 1  # The catalog lookup, and no write.
+
+    def test_the_scope_constant_is_read_only_whatever_the_environment(self, monkeypatch):
+        """GOOGLE_HEALTH_MCP_WRITE=1 exported must not change what the suite checks."""
+        assert config.GOOGLE_SCOPES == config.requested_scopes(write_enabled=False)

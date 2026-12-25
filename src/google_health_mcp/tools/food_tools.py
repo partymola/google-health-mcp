@@ -51,8 +51,8 @@ async def health_get_food_log(
     date, the local date it was logged for, and data_source. It also carries
     start_time and end_time in UTC, and start_utc_offset for the local time;
     on entries logged in the app, end_time falls seconds after start_time.
-    Each food entry also carries entry_id, the short id
-    health_delete_logged_entry accepts (null if Google sent no usable name).
+    Each food entry also carries entry_id, its short id (null if Google sent
+    no usable name).
     entry_count is how many entries both lists hold.
     """
     start, end = parse_date(start_date, end_date, default_days=7 if include_entries else 30)

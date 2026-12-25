@@ -51,9 +51,8 @@ async def health_get_exercises(
     start and end times with their UTC offsets, active_seconds, notes, Google's
     metrics_summary whole (pace, speed, elevation, heart-rate zone durations,
     mobility), exercise_metadata (hasGps, pool length) and data_source.
-    entry_id is the short id health_delete_logged_entry accepts (null for an
-    imported workout); log_id is the full resource name that
-    health_get_exercise_route takes.
+    entry_id is the workout's short id (null for an imported workout); log_id
+    is the full resource name that health_get_exercise_route takes.
     Note: HR data from cycling may be unreliable (optical sensor vs handlebar grip).
     """
     start, end = parse_date(start_date, end_date, default_days=30)

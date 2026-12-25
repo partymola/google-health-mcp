@@ -112,7 +112,9 @@ def requested_scopes(write_enabled: bool | None = None) -> str:
     return " ".join(scopes)
 
 
-GOOGLE_SCOPES = requested_scopes()
+# The read scopes alone, whatever the environment: `auth` asks for
+# `requested_scopes()`, which adds the write scopes only when writing is on.
+GOOGLE_SCOPES = requested_scopes(write_enabled=False)
 
 
 def missing_scopes(granted) -> list[str] | None:
