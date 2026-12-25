@@ -2,7 +2,7 @@
 
 import anyio
 
-from .. import db
+from .. import api, db
 from ..helpers import empty_answer, format_response, parse_date, require_auth
 from ..mcp_instance import mcp
 from .sync_tools import refresh_before_query
@@ -51,6 +51,8 @@ async def health_get_food_log(
     date, the local date it was logged for, and data_source. It also carries
     start_time and end_time in UTC, and start_utc_offset for the local time;
     on entries logged in the app, end_time falls seconds after start_time.
+    Each food entry also carries entry_id, its short id (null if Google sent
+    no usable name).
     entry_count is how many entries both lists hold.
     """
     start, end = parse_date(start_date, end_date, default_days=7 if include_entries else 30)
@@ -94,6 +96,11 @@ async def health_get_food_log(
                         "end_time": interval.get("endTime"),
                         "start_utc_offset": interval.get("startUtcOffset"),
                         "data_source": point.get("dataSource"),
+                        **(
+                            {"entry_id": api.entry_id_from_name(point.get("name"), "nutrition-log")}
+                            if table == "food_entries"
+                            else {}
+                        ),
                     }
                 )
         logged[table] = items

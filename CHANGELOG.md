@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased - 1.15.0
+
+### When you turn on writing
+
+- Opt-in write tools, behind `GOOGLE_HEALTH_MCP_WRITE=1`. Off by default, so a read-only install is unchanged: it asks for the same permissions and shows no new tools.
+  - `health_search_foods` searches Google Health's food catalog for a food's `food_id`, macros and serving `unit_id`s, under the `nutrition.readonly` permission you already grant. It uses a filter Google does not document, measured to match words partially and without regard to case, and passes on what Google sends for the model to choose from.
+  - `health_log_food` logs a catalog food by `food_id`, `amount` and serving `unit_id`, with an optional meal type and local time. It checks the food and unit against the catalog first, and Google works out the calories and nutrients.
+  - `health_log_workout` logs a workout with its type, local start time and duration, and optional calories, distance and notes.
+  - `health_delete_logged_entry` deletes a food entry or workout this app created, by its `entry_id`, and reports success only when Google's reply lists the entry as deleted.
+  - A write is refused before anything is sent if it is in the future, more than 30 days old, a workout over 24 hours, 10,000 kcal or 500 km, or a food amount over 5,000.
+  - `auth` asks for `nutrition.writeonly` and `activity_and_fitness.writeonly` only with writing on, and `doctor` reports a missing write permission or a mistyped `GOOGLE_HEALTH_MCP_WRITE`.
+
+### When you ask about your data
+
+- `health_get_food_log` (with `include_entries`) and `health_get_exercises` give each food entry and workout an `entry_id`, the id `health_delete_logged_entry` takes. An entry whose create reply was lost can be found and deleted this way.
+
 ## 1.14.0 - 2026-12-23
 
 This release makes syncs, imports and rebuilds more careful with your history. Setup mistakes also get clearer messages. Most of it covers situations you may never have met. The end of these notes has three things to check after upgrading.

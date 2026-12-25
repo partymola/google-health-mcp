@@ -65,3 +65,29 @@ class LiveRefreshFailed(GoogleHealthError, RuntimeError):
     permission is the exception: it was never fetched, so its note says only
     which permission is missing and what to do.
     """
+
+
+class WriteNotGranted(GoogleHealthError):
+    """A write tool was called while writes are disabled or the grant lacks its scope."""
+
+
+class RejectedEntry(GoogleHealthError):
+    """Google rejected a write payload with HTTP 400.
+
+    Carries a fixed message naming only the status and operation, never any
+    submitted field value or text from Google's error response.
+    """
+
+
+class InvalidEntryError(GoogleHealthError, ValueError):
+    """A write tool argument failed validation before any API call."""
+
+
+class EntryNotFound(GoogleHealthError):
+    """A delete Google answered without deleting the entry asked for.
+
+    Measured on 2026-12-24: a delete of an id already deleted is answered
+    `{"done": true}` with no `response`, where a real delete lists the
+    deleted point. That answer is not a success. An id this client never
+    created is assumed, not measured, to be answered the same way.
+    """

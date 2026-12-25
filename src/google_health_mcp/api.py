@@ -26,7 +26,7 @@ from urllib.parse import quote, urlencode
 
 from . import config
 from .auth import RefreshNetworkError, TokenRefused, refresh_google_token
-from .errors import GoogleHealthError
+from .errors import EntryNotFound, GoogleHealthError, RejectedEntry
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +116,10 @@ SERVER_ERROR_WAITS = (1, 2, 4)
 
 class HealthAPIError(GoogleHealthError):
     """General API error."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        self.status_code = status_code
+        super().__init__(message)
 
 
 class APINotEnabled(HealthAPIError):
@@ -305,13 +309,13 @@ def _classify_google_api_error(error: urllib.error.HTTPError):
     )
 
 
-def _operation(path: str) -> str:
+def _operation(path: str, default_method: str = "list") -> str:
     """What a request was for, fit for a message: a data type and method, never a
     resource name, since those carry the account's user id."""
     parts = path.split("/")
     if "dataTypes" in parts and parts.index("dataTypes") + 1 < len(parts):
         data_type = parts[parts.index("dataTypes") + 1]
-        method = parts[-1].rsplit(":", 1)[1] if ":" in parts[-1] else "list"
+        method = parts[-1].rsplit(":", 1)[1] if ":" in parts[-1] else default_method
         return f"{data_type} {method}"
     return parts[-1]
 
@@ -333,17 +337,24 @@ def _is_account_not_linked(error: urllib.error.HTTPError) -> bool:
         return False
 
 
-def google_get(path: str, params: dict, body: dict | None = None) -> dict:
-    """One authenticated request against the Google Health API.
+def _google_request(
+    path: str,
+    params: dict,
+    body: dict | None = None,
+    *,
+    retry_server_errors: bool = True,
+    is_write: bool = False,
+    default_method: str | None = None,
+    outcome: str = "recorded",
+) -> dict:
+    """Send one authenticated request against the Google Health API.
 
-    A body makes it the POST the rollup methods require; without one it is a
-    GET with the params in the query string. A request answered with 500, 502
-    or 503 is sent again after each of `SERVER_ERROR_WAITS` before the error
-    is reported.
-
-    The token layer's two failure types are mapped to two different errors, the
-    body is read and parsed in separate steps so an unreadable one is reported
-    rather than escaping, and no response content reaches any message.
+    Reads retry on 500, 502 and 503 after each of `SERVER_ERROR_WAITS`. Writes
+    pass `retry_server_errors=False` and `is_write=True`: create has no client
+    idempotency key, so repeating a failed write risks duplicate entries, and a
+    400 becomes `RejectedEntry` without quoting the response body. `outcome`
+    is the word a write's uncertain-state warning uses: "recorded" for a
+    create, "deleted" for a delete.
     """
     if config.OFFLINE_MODE:
         raise HealthOfflineError(
@@ -368,8 +379,11 @@ def google_get(path: str, params: dict, body: dict | None = None) -> dict:
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=payload, headers=headers)
+    op = _operation(path, default_method or ("create" if is_write else "list"))
+    uncertain = _uncertain(outcome)
+    waits = (*SERVER_ERROR_WAITS, None) if retry_server_errors else (None,)
     # The trailing None is the last attempt, whose server error is reported.
-    for wait in (*SERVER_ERROR_WAITS, None):
+    for wait in waits:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read()
@@ -386,23 +400,377 @@ def google_get(path: str, params: dict, body: dict | None = None) -> dict:
             if e.code in (401, 403):
                 raise _classify_google_api_error(e) from e
             if e.code == 504:
-                raise GoogleGatewayTimeout("Google timed out serving the request.") from e
+                msg = "Google timed out serving the request."
+                if is_write:
+                    msg += f" {uncertain}"
+                raise GoogleGatewayTimeout(msg) from e
             if e.code == 400 and _is_account_not_linked(e):
                 raise AccountNotLinked(ACCOUNT_NOT_LINKED_MESSAGE) from e
-            raise HealthAPIError(f"API error {e.code} for {_operation(path)}") from e
+            if e.code == 400 and is_write:
+                raise RejectedEntry(
+                    f"API error 400 for {op}: Google rejected the entry; check the fields."
+                ) from e
+            msg = f"API error {e.code} for {op}"
+            if is_write and e.code in (500, 502, 503):
+                msg += f". {uncertain}"
+            raise HealthAPIError(msg, status_code=e.code) from e
         except (OSError, http.client.HTTPException) as e:
             # A timeout, a refused or reset connection, a failed lookup, or a
             # response cut off mid-read: no answer, so the next request is
             # likely to fare the same.
-            raise HealthNetworkError("Network error. Check your connection.") from e
+            msg = "Network error. Check your connection."
+            if is_write:
+                msg += f" {uncertain}"
+            raise HealthNetworkError(msg) from e
 
+    # A write answered 200 may have been saved whatever its body says, so a
+    # body that cannot be read still carries the warning.
+    after = f" {uncertain}" if is_write else ""
     try:
-        body = json.loads(raw)
+        parsed = json.loads(raw)
     except (ValueError, RecursionError) as e:
-        raise HealthAPIError("Google returned an unreadable response.") from e
-    if not isinstance(body, dict):
-        raise HealthAPIError("Google returned an unexpected response shape.")
-    return body
+        raise HealthAPIError(f"Google returned an unreadable response.{after}") from e
+    if not isinstance(parsed, dict):
+        raise HealthAPIError(f"Google returned an unexpected response shape.{after}")
+    return parsed
+
+
+def _uncertain(outcome: str) -> str:
+    """The warning for a write whose result is unknown, naming where to look.
+
+    A sync fetches only the last few days, so the check has to be a live read
+    over the entry's own date.
+    """
+    return (
+        f"The entry may or may not have been {outcome}. Before trying again, check with "
+        "live=True over the entry's date (health_get_food_log also needs include_entries=True)."
+    )
+
+
+def google_get(
+    path: str,
+    params: dict,
+    body: dict | None = None,
+    *,
+    retry_server_errors: bool = True,
+) -> dict:
+    """One authenticated read request against the Google Health API.
+
+    A body makes it the POST the rollup methods require; without one it is a
+    GET with the params in the query string. A request answered with 500, 502
+    or 503 is sent again after each of `SERVER_ERROR_WAITS` before the error
+    is reported unless `retry_server_errors` is False.
+
+    The token layer's two failure types are mapped to two different errors, the
+    body is read and parsed in separate steps so an unreadable one is reported
+    rather than escaping, and no response content reaches any message.
+    """
+    return _google_request(
+        path,
+        params,
+        body,
+        retry_server_errors=retry_server_errors,
+        is_write=False,
+    )
+
+
+#: Safe short ID for a single data point (no slashes, traversal, or query chars).
+_DATA_POINT_ID = re.compile(r"[A-Za-z0-9_-]+")
+_DATA_POINT_NAME = re.compile(
+    r"users/[^/]+/dataTypes/(?P<data_type>[a-z-]+)/dataPoints/(?P<id>[A-Za-z0-9_-]+)"
+)
+
+
+def google_write(path: str, body: dict, *, outcome: str = "recorded") -> dict | None:
+    """One authenticated write POST against the Google Health API.
+
+    Never retries on 5xx: Google Health create endpoints have no client-supplied
+    idempotency key, so retrying would create duplicate entries. Unwraps the
+    Google `Operation` envelope and returns its `response`, or None when it has
+    none. Anything short of `done: true` is reported as an unknown result,
+    never quoting response content.
+    """
+    op = _operation(path, "create")
+    envelope = _google_request(
+        path, {}, body, retry_server_errors=False, is_write=True, outcome=outcome
+    )
+    if "error" in envelope:
+        raise HealthAPIError(f"Operation failed for {op}")
+    if envelope.get("done") is not True:
+        raise HealthAPIError(f"Google did not confirm the {op}. {_uncertain(outcome)}")
+    response = envelope.get("response")
+    if response is not None and not isinstance(response, dict):
+        raise HealthAPIError(
+            f"Google returned an unexpected response shape for {op}. {_uncertain(outcome)}"
+        )
+    return response
+
+
+def _strip_data_point_id(name, expected_type: str) -> str | None:
+    """Extract the short data point ID from a resource name, stripping any user ID."""
+    if not isinstance(name, str):
+        return None
+    match = _DATA_POINT_NAME.fullmatch(name)
+    if not match or match.group("data_type") != expected_type:
+        return None
+    return match.group("id")
+
+
+def entry_id_from_name(name, data_type: str) -> str | None:
+    """The short id a delete accepts, from a point's full resource name.
+
+    None for anything that is not a well-formed name of `data_type`. The full
+    name carries the account's user id, so read tools hand out this instead.
+    """
+    return _strip_data_point_id(name, data_type)
+
+
+def _clean_number(value) -> int | float | None:
+    """Round protobuf float32 noise while keeping milligram precision."""
+    if not config.is_number(value):
+        return None
+    rounded = round(float(value), 4)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def _extract_nutrient_grams(nutrients, target: str) -> int | float | None:
+    """Return one named nutrient's weight in grams from a Google nutrients list."""
+    if not isinstance(nutrients, list):
+        return None
+    for item in nutrients:
+        if not isinstance(item, dict) or item.get("nutrient") != target:
+            continue
+        qty = item.get("quantity")
+        if isinstance(qty, dict):
+            return _clean_number(qty.get("grams"))
+    return None
+
+
+def _normalize_food_serving(serving) -> dict | None:
+    """Normalize a Google `Food.FoodServing` without exposing any `users/...` path."""
+    if not isinstance(serving, dict):
+        return None
+    unit_id = _strip_data_point_id(serving.get("foodMeasurementUnit"), "food-measurement-unit")
+    if not unit_id:
+        return None
+    out: dict = {"unit_id": unit_id}
+    unit_name = serving.get("foodMeasurementUnitDisplayName")
+    if isinstance(unit_name, str) and unit_name.strip():
+        out["unit"] = unit_name.strip()
+    amount = _clean_number(serving.get("amount"))
+    if amount is not None:
+        out["amount"] = amount
+    multiplier = _clean_number(serving.get("multiplier"))
+    if multiplier is not None:
+        out["multiplier"] = multiplier
+    return out
+
+
+def _normalize_food_point(point) -> dict | None:
+    """Normalize a Google `food` DataPoint for tool output and unit validation."""
+    if not isinstance(point, dict):
+        return None
+    food_id = _strip_data_point_id(point.get("name"), "food")
+    food = point.get("food")
+    if not food_id or not isinstance(food, dict):
+        return None
+
+    out: dict = {
+        "food_id": food_id,
+        "name": food.get("displayName"),
+        "access_level": (
+            "private" if food.get("accessLevel") == "FOOD_ACCESS_LEVEL_PRIVATE" else "public"
+        ),
+    }
+    brand = food.get("brand")
+    if isinstance(brand, str) and brand.strip():
+        out["brand"] = brand.strip()
+    lang = food.get("languageCode")
+    if isinstance(lang, str) and lang.strip():
+        out["language"] = lang.strip()
+
+    energy = food.get("energyAvg")
+    if isinstance(energy, dict):
+        kcal = _clean_number(energy.get("kcal"))
+        if kcal is not None:
+            out["energy_kcal"] = kcal
+    protein = _extract_nutrient_grams(food.get("nutrients"), "PROTEIN")
+    if protein is not None:
+        out["protein_g"] = protein
+    carbs = food.get("totalCarbohydrate")
+    if isinstance(carbs, dict):
+        carbs_g = _clean_number(carbs.get("grams"))
+        if carbs_g is not None:
+            out["carbs_g"] = carbs_g
+    fat = food.get("totalFat")
+    if isinstance(fat, dict):
+        fat_g = _clean_number(fat.get("grams"))
+        if fat_g is not None:
+            out["fat_g"] = fat_g
+
+    default_serving = _normalize_food_serving(food.get("defaultServing"))
+    if default_serving is not None:
+        out["default_serving"] = default_serving
+
+    servings: list[dict] = []
+    seen_units: set[str] = set()
+    raw_servings = food.get("servings")
+    if isinstance(raw_servings, list):
+        for raw in raw_servings:
+            norm = _normalize_food_serving(raw)
+            if norm is None or norm["unit_id"] in seen_units:
+                continue
+            seen_units.add(norm["unit_id"])
+            servings.append(norm)
+    if default_serving is not None and default_serving["unit_id"] not in seen_units:
+        servings.insert(0, default_serving)
+    out["servings"] = servings
+    return out
+
+
+def _food_name_filter(query: str) -> str:
+    """The `food` list filter that searches the catalog by display name.
+
+    Measured, not documented: Google's filter reference lists no field for the
+    `food` type, and its docs say only to list `food` to find ids. Probed on
+    2026-12-23: an unknown field is refused with 400, so the filter is applied
+    rather than ignored; matching is case-insensitive and partial ("oat" finds
+    names containing "oats"), not equality; and a term that matches nothing
+    can still be answered with unrelated foods. The results are passed on as
+    sent, for the model to choose from: a word match of its own would drop
+    good ones ("jamon" against "Jamón"). The query is one escaped string
+    literal, so it cannot add clauses.
+    """
+    escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+    return f'food.display_name = "{escaped}"'
+
+
+#: Pages a search follows past empty ones before answering that nothing matched.
+SEARCH_MAX_PAGES = 5
+
+
+def search_google_foods(query: str, page_size: int = 10) -> list[dict]:
+    """Search Google Health's food catalog by display name.
+
+    Uses the undocumented filter in `_food_name_filter` under
+    `nutrition.readonly`, returning normalized items with short `food_id` and
+    `unit_id` values and never exposing account user IDs. Answers with the
+    first page that holds any food: an empty page carrying a `nextPageToken`
+    is not an empty answer, as `list_google_data_points` explains, so up to
+    `SEARCH_MAX_PAGES` are followed. A 400 means Google refused the filter,
+    reported as such, never with the response body.
+    """
+    params = {"filter": _food_name_filter(query), "pageSize": page_size}
+    for _ in range(SEARCH_MAX_PAGES):
+        try:
+            body = google_get("users/me/dataTypes/food/dataPoints", params)
+        except HealthAPIError as e:
+            if e.status_code == 400:
+                raise HealthAPIError(
+                    "API error 400 for food list: Google refused the food name filter, "
+                    "so catalog search is unavailable.",
+                    status_code=400,
+                ) from e
+            raise
+        points = body.get("dataPoints")
+        if points is not None and not isinstance(points, list):
+            raise HealthAPIError("Google returned an unexpected response shape.")
+        foods = [item for p in (points or []) if (item := _normalize_food_point(p)) is not None]
+        token = body.get("nextPageToken")
+        if foods or not token:
+            return foods
+        params = {**params, "pageToken": token}
+    return []
+
+
+def get_google_food(food_id: str) -> dict | None:
+    """Fetch one Google Health food catalog item by its short ID, or None on 404."""
+    if not isinstance(food_id, str) or not _DATA_POINT_ID.fullmatch(food_id):
+        raise ValueError("food_id must be a single data point identifier")
+    try:
+        point = _google_request(
+            f"users/me/dataTypes/food/dataPoints/{food_id}",
+            {},
+            retry_server_errors=True,
+            is_write=False,
+            default_method="get",
+        )
+    except HealthAPIError as e:
+        if e.status_code == 404:
+            return None
+        raise
+    item = _normalize_food_point(point)
+    if item is None:
+        raise HealthAPIError("Google returned an unexpected food catalog response shape.")
+    return item
+
+
+def create_google_data_point_response(data_type: str, body: dict) -> tuple[str, dict]:
+    """Create one data point of a writable type and return `(entry_id, response)`.
+
+    Validates the response's `name` and strips the `users/{user}/...` prefix
+    so the account's user ID never leaves the client layer.
+    """
+    writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
+    if data_type not in writable:
+        raise ValueError(f"{data_type} is not a data type this package writes")
+    response = google_write(f"users/me/dataTypes/{data_type}/dataPoints", body) or {}
+    entry_id = _strip_data_point_id(response.get("name"), data_type)
+    if not entry_id:
+        raise HealthAPIError(
+            f"Google's reply to the {data_type} create carried no usable entry id. "
+            f"{_uncertain('recorded')}"
+        )
+    return entry_id, response
+
+
+def create_google_data_point(data_type: str, body: dict) -> str:
+    """Create one data point of a writable type and return its short entry ID.
+
+    Strips the `users/{user}/...` prefix so the account's user ID never leaves
+    the client layer.
+    """
+    entry_id, _ = create_google_data_point_response(data_type, body)
+    return entry_id
+
+
+def delete_google_data_point(data_type: str, entry_id: str) -> None:
+    """Delete one data point this app created, addressed by its short ID.
+
+    Returns only when Google's answer lists that point as deleted. Measured
+    on 2026-12-24: a delete answers `done: true` with a
+    `BatchDeleteDataPointsResponse` whose `dataPoints` holds each point it
+    removed, and a delete of an id already deleted is answered `done: true`
+    with no `response` at all. Any such bare answer is treated as not found,
+    whatever the reason; an id this client never created is assumed, not
+    measured, to get it too.
+    """
+    writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
+    if data_type not in writable:
+        raise ValueError(f"{data_type} is not a data type this package writes")
+    if not isinstance(entry_id, str) or not _DATA_POINT_ID.fullmatch(entry_id):
+        raise ValueError("entry_id must be a single data point identifier")
+    op = f"{data_type} batchDelete"
+    response = google_write(
+        f"users/me/dataTypes/{data_type}/dataPoints:batchDelete",
+        {"names": [f"users/me/dataTypes/{data_type}/dataPoints/{entry_id}"]},
+        outcome="deleted",
+    )
+    if response is None:
+        raise EntryNotFound(
+            f"Google deleted nothing for {op}: no entry with that entry_id that this app "
+            "created exists. It may already have been deleted."
+        )
+    deleted = response.get("dataPoints")
+    if not isinstance(deleted, list):
+        raise HealthAPIError(
+            f"Google returned an unexpected response shape for {op}. {_uncertain('deleted')}"
+        )
+    ids = {_strip_data_point_id(p.get("name"), data_type) for p in deleted if isinstance(p, dict)}
+    if entry_id not in ids:
+        raise HealthAPIError(
+            f"Google's reply to {op} did not list the entry. {_uncertain('deleted')}"
+        )
 
 
 class GoogleGatewayTimeout(HealthAPIError):

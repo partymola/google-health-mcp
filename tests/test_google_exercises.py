@@ -315,3 +315,24 @@ def test_a_total_of_decimal_calories_carries_no_float_noise(tmp_db):
     tmp_db.commit()
     (period,) = _trend_exercises(tmp_db, "2026-03-01", "2026-03-31", "monthly")["periods"]
     assert period["total_calories"] == 614.2
+
+
+class TestTheToolHandsOutTheIdTheDeleteToolTakes:
+    """A workout whose create reply was lost is found by a read, then deleted by its id."""
+
+    async def test_a_synced_workout_carries_its_short_id(self, tmp_db, sync):
+        from pathlib import Path
+
+        sync([_exercise(name="users/4242/dataTypes/exercise/dataPoints/wrk-9")])
+        db_path = Path(tmp_db.execute("PRAGMA database_list").fetchone()[2])
+        (entry,) = (await _call_exercises(db_path))["exercises"]
+        assert entry["entry_id"] == "wrk-9"
+
+    async def test_an_imported_workout_has_none(self, tmp_db):
+        from pathlib import Path
+
+        db.save_exercise(tmp_db, "1234567", {"date": "2026-03-15", "name": "Ride"})
+        tmp_db.commit()
+        db_path = Path(tmp_db.execute("PRAGMA database_list").fetchone()[2])
+        (entry,) = (await _call_exercises(db_path))["exercises"]
+        assert entry["entry_id"] is None
