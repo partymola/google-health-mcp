@@ -740,8 +740,10 @@ def delete_google_data_point(data_type: str, entry_id: str) -> None:
     Returns only when Google's answer lists that point as deleted. Measured
     on 2026-12-24: a delete answers `done: true` with a
     `BatchDeleteDataPointsResponse` whose `dataPoints` holds each point it
-    removed, and a delete of an id that is gone or never this client's is
-    answered `done: true` with no `response` at all.
+    removed, and a delete of an id already deleted is answered `done: true`
+    with no `response` at all. Any such bare answer is treated as not found,
+    whatever the reason; an id this client never created is assumed, not
+    measured, to get it too.
     """
     writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
     if data_type not in writable:

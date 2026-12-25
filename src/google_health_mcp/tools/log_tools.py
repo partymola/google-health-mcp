@@ -479,9 +479,9 @@ async def health_delete_logged_entry(
             resource name).
 
     Returns data_type, entry_id, deleted=True and a note, only when Google's
-    answer lists the entry as deleted. An entry that is gone already, or was
-    never this app's, is refused as not found; any other answer is reported
-    as an unknown result.
+    answer lists the entry as deleted. A reply that deletes nothing, as Google
+    gives for an entry already deleted, is refused as not found; any other
+    answer is reported as an unknown result.
     """
     if data_type not in _WRITABLE_DATA_TYPES:
         raise InvalidEntryError(
