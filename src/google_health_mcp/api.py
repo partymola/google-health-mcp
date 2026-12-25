@@ -108,9 +108,9 @@ def _reset_seconds(error) -> int:
     return min(seconds, MAX_RATE_LIMIT_WAIT)
 
 
-#: Seconds to wait before asking again after a 500, 502 or 503. Every request
-#: here is a read, so repeating one is safe; the total is kept short because
-#: the wait happens on the thread serving a tool call.
+#: Seconds to wait before asking again after a 500, 502 or 503. Only a read is
+#: repeated, never a write; the total is kept short because the wait happens on
+#: the thread serving a tool call.
 SERVER_ERROR_WAITS = (1, 2, 4)
 
 
@@ -342,19 +342,16 @@ def _google_request(
     params: dict,
     body: dict | None = None,
     *,
-    retry_server_errors: bool = True,
-    is_write: bool = False,
-    default_method: str | None = None,
-    outcome: str = "recorded",
+    method: str = "list",
+    unconfirmed: str | None = None,
 ) -> dict:
     """Send one authenticated request against the Google Health API.
 
-    Reads retry on 500, 502 and 503 after each of `SERVER_ERROR_WAITS`. Writes
-    pass `retry_server_errors=False` and `is_write=True`: create has no client
-    idempotency key, so repeating a failed write risks duplicate entries, and a
-    400 becomes `RejectedEntry` without quoting the response body. `outcome`
-    is the word a write's uncertain-state warning uses: "recorded" for a
-    create, "deleted" for a delete.
+    `unconfirmed` marks a write, and is the warning appended to every failure
+    that leaves its result unknown. A read is retried on 500, 502 and 503 after
+    each of `SERVER_ERROR_WAITS`; a write never is, since create has no client
+    idempotency key and a repeat could log the entry twice. A 400 on a write
+    becomes `RejectedEntry` without quoting the response body.
     """
     if config.OFFLINE_MODE:
         raise HealthOfflineError(
@@ -379,9 +376,9 @@ def _google_request(
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=payload, headers=headers)
-    op = _operation(path, default_method or ("create" if is_write else "list"))
-    uncertain = _uncertain(outcome)
-    waits = (*SERVER_ERROR_WAITS, None) if retry_server_errors else (None,)
+    op = _operation(path, method)
+    after = f" {unconfirmed}" if unconfirmed else ""
+    waits = (*SERVER_ERROR_WAITS, None) if unconfirmed is None else (None,)
     # The trailing None is the last attempt, whose server error is reported.
     for wait in waits:
         try:
@@ -391,7 +388,10 @@ def _google_request(
         except urllib.error.HTTPError as e:
             if e.code in (500, 502, 503) and wait is not None:
                 logger.info(
-                    "Google answered %d for %s; retrying in %gs", e.code, _operation(path), wait
+                    "Google answered %d for %s; retrying in %gs",
+                    e.code,
+                    _operation(path, method),
+                    wait,
                 )
                 time.sleep(wait)
                 continue
@@ -400,32 +400,25 @@ def _google_request(
             if e.code in (401, 403):
                 raise _classify_google_api_error(e) from e
             if e.code == 504:
-                msg = "Google timed out serving the request."
-                if is_write:
-                    msg += f" {uncertain}"
-                raise GoogleGatewayTimeout(msg) from e
+                raise GoogleGatewayTimeout(f"Google timed out serving the request.{after}") from e
             if e.code == 400 and _is_account_not_linked(e):
                 raise AccountNotLinked(ACCOUNT_NOT_LINKED_MESSAGE) from e
-            if e.code == 400 and is_write:
+            if e.code == 400 and unconfirmed:
                 raise RejectedEntry(
-                    f"API error 400 for {op}: Google rejected the entry; check the fields."
+                    f"API error 400 for {op}: Google rejected it; check the values sent."
                 ) from e
             msg = f"API error {e.code} for {op}"
-            if is_write and e.code in (500, 502, 503):
-                msg += f". {uncertain}"
+            if unconfirmed and (e.code >= 500 or e.code in (408, 499)):
+                msg += f".{after}"
             raise HealthAPIError(msg, status_code=e.code) from e
         except (OSError, http.client.HTTPException) as e:
             # A timeout, a refused or reset connection, a failed lookup, or a
             # response cut off mid-read: no answer, so the next request is
             # likely to fare the same.
-            msg = "Network error. Check your connection."
-            if is_write:
-                msg += f" {uncertain}"
-            raise HealthNetworkError(msg) from e
+            raise HealthNetworkError(f"Network error. Check your connection.{after}") from e
 
     # A write answered 200 may have been saved whatever its body says, so a
     # body that cannot be read still carries the warning.
-    after = f" {uncertain}" if is_write else ""
     try:
         parsed = json.loads(raw)
     except (ValueError, RecursionError) as e:
@@ -435,43 +428,32 @@ def _google_request(
     return parsed
 
 
-def _uncertain(outcome: str) -> str:
-    """The warning for a write whose result is unknown, naming where to look.
-
-    A sync fetches only the last few days, so the check has to be a live read
-    over the entry's own date.
-    """
-    return (
-        f"The entry may or may not have been {outcome}. Before trying again, check with "
-        "live=True over the entry's date (health_get_food_log also needs include_entries=True)."
-    )
+#: Where to look for an entry whose date the caller did not name. A sync fetches
+#: only the last few days, so it has to be a live read over the entry's own date.
+_READ_ITS_DATE = (
+    "check with live=True over the entry's date "
+    "(health_get_food_log also needs include_entries=True)"
+)
 
 
-def google_get(
-    path: str,
-    params: dict,
-    body: dict | None = None,
-    *,
-    retry_server_errors: bool = True,
-) -> dict:
+def _unconfirmed(outcome: str, read_back: str = _READ_ITS_DATE) -> str:
+    """The warning for a write whose result is unknown, naming where to look."""
+    return f"The entry may or may not have been {outcome}. Before trying again, {read_back}."
+
+
+def google_get(path: str, params: dict, body: dict | None = None) -> dict:
     """One authenticated read request against the Google Health API.
 
     A body makes it the POST the rollup methods require; without one it is a
     GET with the params in the query string. A request answered with 500, 502
     or 503 is sent again after each of `SERVER_ERROR_WAITS` before the error
-    is reported unless `retry_server_errors` is False.
+    is reported.
 
     The token layer's two failure types are mapped to two different errors, the
     body is read and parsed in separate steps so an unreadable one is reported
     rather than escaping, and no response content reaches any message.
     """
-    return _google_request(
-        path,
-        params,
-        body,
-        retry_server_errors=retry_server_errors,
-        is_write=False,
-    )
+    return _google_request(path, params, body)
 
 
 #: Safe short ID for a single data point (no slashes, traversal, or query chars).
@@ -481,27 +463,24 @@ _DATA_POINT_NAME = re.compile(
 )
 
 
-def google_write(path: str, body: dict, *, outcome: str = "recorded") -> dict | None:
-    """One authenticated write POST against the Google Health API.
+def google_write(path: str, body: dict, unconfirmed: str) -> dict | None:
+    """One authenticated write POST against the Google Health API, never retried.
 
-    Never retries on 5xx: Google Health create endpoints have no client-supplied
-    idempotency key, so retrying would create duplicate entries. Unwraps the
-    Google `Operation` envelope and returns its `response`, or None when it has
-    none. Anything short of `done: true` is reported as an unknown result,
-    never quoting response content.
+    Unwraps the Google `Operation` envelope and returns its `response`, or None
+    when it has none. A 200 without `done: true` carries the `unconfirmed`
+    warning, and so does an operation error, which can be a deadline Google
+    missed after saving. No message quotes response content.
     """
     op = _operation(path, "create")
-    envelope = _google_request(
-        path, {}, body, retry_server_errors=False, is_write=True, outcome=outcome
-    )
-    if "error" in envelope:
-        raise HealthAPIError(f"Operation failed for {op}")
+    envelope = _google_request(path, {}, body, method="create", unconfirmed=unconfirmed)
+    if envelope.get("error"):
+        raise HealthAPIError(f"Operation failed for {op}. {unconfirmed}")
     if envelope.get("done") is not True:
-        raise HealthAPIError(f"Google did not confirm the {op}. {_uncertain(outcome)}")
+        raise HealthAPIError(f"Google did not confirm the {op}. {unconfirmed}")
     response = envelope.get("response")
     if response is not None and not isinstance(response, dict):
         raise HealthAPIError(
-            f"Google returned an unexpected response shape for {op}. {_uncertain(outcome)}"
+            f"Google returned an unexpected response shape for {op}. {unconfirmed}"
         )
     return response
 
@@ -688,13 +667,7 @@ def get_google_food(food_id: str) -> dict | None:
     if not isinstance(food_id, str) or not _DATA_POINT_ID.fullmatch(food_id):
         raise ValueError("food_id must be a single data point identifier")
     try:
-        point = _google_request(
-            f"users/me/dataTypes/food/dataPoints/{food_id}",
-            {},
-            retry_server_errors=True,
-            is_write=False,
-            default_method="get",
-        )
+        point = _google_request(f"users/me/dataTypes/food/dataPoints/{food_id}", {}, method="get")
     except HealthAPIError as e:
         if e.status_code == 404:
             return None
@@ -705,32 +678,31 @@ def get_google_food(food_id: str) -> dict | None:
     return item
 
 
-def create_google_data_point_response(data_type: str, body: dict) -> tuple[str, dict]:
+def create_google_data_point_response(
+    data_type: str, body: dict, read_back: str = _READ_ITS_DATE
+) -> tuple[str, dict]:
     """Create one data point of a writable type and return `(entry_id, response)`.
 
     Validates the response's `name` and strips the `users/{user}/...` prefix
-    so the account's user ID never leaves the client layer.
+    so the account's user ID never leaves the client layer. `read_back` says how
+    to look for the entry, for the warning when the result is unknown.
     """
     writable = {t for types in config.GOOGLE_SCOPE_WRITERS.values() for t in types}
     if data_type not in writable:
         raise ValueError(f"{data_type} is not a data type this package writes")
-    response = google_write(f"users/me/dataTypes/{data_type}/dataPoints", body) or {}
+    unconfirmed = _unconfirmed("recorded", read_back)
+    response = google_write(f"users/me/dataTypes/{data_type}/dataPoints", body, unconfirmed) or {}
     entry_id = _strip_data_point_id(response.get("name"), data_type)
     if not entry_id:
         raise HealthAPIError(
-            f"Google's reply to the {data_type} create carried no usable entry id. "
-            f"{_uncertain('recorded')}"
+            f"Google's reply to the {data_type} create carried no usable entry id. {unconfirmed}"
         )
     return entry_id, response
 
 
-def create_google_data_point(data_type: str, body: dict) -> str:
-    """Create one data point of a writable type and return its short entry ID.
-
-    Strips the `users/{user}/...` prefix so the account's user ID never leaves
-    the client layer.
-    """
-    entry_id, _ = create_google_data_point_response(data_type, body)
+def create_google_data_point(data_type: str, body: dict, read_back: str = _READ_ITS_DATE) -> str:
+    """`create_google_data_point_response`, for a caller that needs only the entry id."""
+    entry_id, _ = create_google_data_point_response(data_type, body, read_back)
     return entry_id
 
 
@@ -751,10 +723,11 @@ def delete_google_data_point(data_type: str, entry_id: str) -> None:
     if not isinstance(entry_id, str) or not _DATA_POINT_ID.fullmatch(entry_id):
         raise ValueError("entry_id must be a single data point identifier")
     op = f"{data_type} batchDelete"
+    unconfirmed = _unconfirmed("deleted")
     response = google_write(
         f"users/me/dataTypes/{data_type}/dataPoints:batchDelete",
         {"names": [f"users/me/dataTypes/{data_type}/dataPoints/{entry_id}"]},
-        outcome="deleted",
+        unconfirmed,
     )
     if response is None:
         raise EntryNotFound(
@@ -764,13 +737,11 @@ def delete_google_data_point(data_type: str, entry_id: str) -> None:
     deleted = response.get("dataPoints")
     if not isinstance(deleted, list):
         raise HealthAPIError(
-            f"Google returned an unexpected response shape for {op}. {_uncertain('deleted')}"
+            f"Google returned an unexpected response shape for {op}. {unconfirmed}"
         )
     ids = {_strip_data_point_id(p.get("name"), data_type) for p in deleted if isinstance(p, dict)}
     if entry_id not in ids:
-        raise HealthAPIError(
-            f"Google's reply to {op} did not list the entry. {_uncertain('deleted')}"
-        )
+        raise HealthAPIError(f"Google's reply to {op} did not list the entry. {unconfirmed}")
 
 
 class GoogleGatewayTimeout(HealthAPIError):

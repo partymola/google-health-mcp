@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `health_log_workout` logs a workout with its type, local start time and duration, and optional calories, distance and notes.
   - `health_delete_logged_entry` deletes a food entry or workout this app created, by its `entry_id`, and reports success only when Google's reply lists the entry as deleted.
   - A write is refused before anything is sent if it is in the future, more than 30 days old, a workout over 24 hours, 10,000 kcal or 500 km, or a food amount over 5,000.
-  - `auth` asks for `nutrition.writeonly` and `activity_and_fitness.writeonly` only with writing on, and `doctor` reports a missing write permission or a mistyped `GOOGLE_HEALTH_MCP_WRITE`.
+  - `auth` asks for `nutrition.writeonly` and `activity_and_fitness.writeonly` only with writing on, or when your current sign-in already holds one. For a read-only sign-in, run `GOOGLE_HEALTH_MCP_WRITE=0 google-health-mcp auth`.
+  - `doctor` reports a missing write permission or a mistyped `GOOGLE_HEALTH_MCP_WRITE`.
 
 ### When you ask about your data
 

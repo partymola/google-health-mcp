@@ -20,9 +20,8 @@ DB_PATH = Path(os.path.expanduser(os.environ.get("GOOGLE_HEALTH_MCP_DB_PATH", _D
 # multi-host setups (one host syncs, others read the shared cache), CI, and
 # privacy. See the "Offline / cache-only mode" section in the README.
 OFFLINE_TRUTHY_VALUES = ("1", "true", "yes", "on")
-# Only meaningful to `doctor`, which warns about a value in neither set - those
-# are typos that silently leave offline mode off. Anything here reads as "off"
-# deliberately and must not be reported as a mistake.
+# A deliberate "off". `doctor` warns about a value in neither set, a typo that
+# silently leaves the mode off, and `WRITE_DECLINED` below reads these too.
 OFFLINE_FALSY_VALUES = ("0", "false", "no", "off")
 OFFLINE_MODE = (
     os.environ.get("GOOGLE_HEALTH_MCP_OFFLINE", "").strip().lower() in OFFLINE_TRUTHY_VALUES
@@ -30,10 +29,11 @@ OFFLINE_MODE = (
 
 # Opt-in write mode: when truthy, `auth` also requests the `.writeonly` scopes
 # in `GOOGLE_SCOPE_WRITERS` and the server registers the write tools. Off by
-# default so existing installs stay strictly read-only.
-WRITE_ENABLED = (
-    os.environ.get("GOOGLE_HEALTH_MCP_WRITE", "").strip().lower() in OFFLINE_TRUTHY_VALUES
-)
+# default so existing installs stay strictly read-only. An explicit falsy value
+# also makes `auth` drop write scopes the current grant holds.
+_WRITE = os.environ.get("GOOGLE_HEALTH_MCP_WRITE", "").strip().lower()
+WRITE_ENABLED = _WRITE in OFFLINE_TRUTHY_VALUES
+WRITE_DECLINED = _WRITE in OFFLINE_FALSY_VALUES
 
 # Google Health API. The client file is Google's downloaded Desktop-client
 # JSON, read as-is rather than reshaped, so a user can drop it in unedited.
@@ -46,7 +46,7 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 # Each read-only scope requested, and what is read under it: data types by
 # their API path, and the calls outside the data-point collection by function
 # name. Never a writeonly scope here - opt-in write scopes live in
-# `GOOGLE_SCOPE_WRITERS` below and are requested only when `WRITE_ENABLED`.
+# `GOOGLE_SCOPE_WRITERS` below.
 #
 # A grant does not gain scopes on refresh, so a scope left out costs every
 # user a second consent. A scope with no reader is a permission granted for
@@ -93,7 +93,7 @@ GOOGLE_SCOPE_READERS: dict[str, tuple[str, ...]] = {
 }
 GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/googlehealth."
 
-# Opt-in write scopes, requested only when GOOGLE_HEALTH_MCP_WRITE is truthy.
+# Opt-in write scopes; `auth._ask_to_write` decides when they are requested.
 # Kept separate from `GOOGLE_SCOPE_READERS` so a missing write scope never
 # causes read syncs to skip nutrition or activity types under the same short
 # name.
@@ -112,8 +112,7 @@ def requested_scopes(write_enabled: bool | None = None) -> str:
     return " ".join(scopes)
 
 
-# The read scopes alone, whatever the environment: `auth` asks for
-# `requested_scopes()`, which adds the write scopes only when writing is on.
+# The read scopes alone, whatever the environment.
 GOOGLE_SCOPES = requested_scopes(write_enabled=False)
 
 

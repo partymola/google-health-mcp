@@ -86,6 +86,7 @@ def _isolate_from_ambient_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(config, "OFFLINE_MODE", False)
     monkeypatch.setattr(config, "WRITE_ENABLED", False)
+    monkeypatch.setattr(config, "WRITE_DECLINED", False)
 
 
 @pytest.fixture

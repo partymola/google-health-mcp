@@ -317,6 +317,8 @@ By default the server is strictly read-only: it requests only `.readonly` scopes
    GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth
    ```
 
+   A later `google-health-mcp auth` asks for the write scopes again if your current sign-in holds one, even without the variable. For a read-only sign-in, run `GOOGLE_HEALTH_MCP_WRITE=0 google-health-mcp auth`. To withdraw the permission from Google altogether, remove the app's access as under [Removing your data](#removing-your-data), then run `auth` again.
+
 3. **Pass `GOOGLE_HEALTH_MCP_WRITE=1` in your MCP client's environment** for this server. Run `GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp doctor` to verify both write scopes are granted.
 
 When enabled, four tools are registered:
@@ -328,9 +330,10 @@ When enabled, four tools are registered:
 
 Notes:
 
-- Sanity limits refuse an entry before any request: no timestamp in the future (a workout must have ended), nothing dated more than 30 days back (the read tools' default window, so anything written can be found and deleted), a workout of at most 24 hours, 10,000 kcal and 500 km, and a food amount of at most 5,000 in its serving unit.
-- Writes are never retried automatically on 5xx errors because Google Health create requests have no client idempotency key. When the result of a write is unknown (a server or network error, or a 200 reply that does not confirm it), the error says the entry may or may not have been saved; check its date with `live=True` before retrying to avoid duplicates.
-- Write tools do not modify the local SQLite cache, and a sync fetches only the last few days. To see a new or deleted entry, read its own date with `live=True` (`health_get_food_log` also needs `include_entries=True`); each write's reply names the exact call.
+- Sanity limits refuse an entry before any request: no timestamp in the future (a workout must have ended), nothing dated more than 30 days back, a workout of at most 24 hours, 10,000 kcal and 500 km, and a food amount of at most 5,000 in its serving unit.
+- Writes are never retried automatically on 5xx errors because Google Health create requests have no client idempotency key. When the result of a write is unknown (a server or network error, or a 200 reply that does not confirm it), the error says the entry may or may not have been saved, and for a new entry names the read that shows it. Do that read before retrying, to avoid duplicates.
+- Write tools do not modify the local SQLite cache, and a sync fetches only the last few days. To see a new or deleted entry, read its own date with `live=True` (`health_get_food_log` also needs `include_entries=True`); the reply to a new entry names the exact call.
+- A workout you log for a day that holds workouts you imported reaches Google Health, but `health_get_exercises` does not show it. Look in the Google Health app instead.
 
 ## Rate limits
 

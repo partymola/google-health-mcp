@@ -157,6 +157,18 @@ def _load_google_client() -> dict:
     return installed
 
 
+def _ask_to_write() -> bool:
+    """Whether a consent asks for the write scopes: writing is on, or the grant holds one.
+
+    GOOGLE_HEALTH_MCP_WRITE usually lives in the MCP client's settings rather
+    than the shell `auth` runs in, and a new grant replaces the old one. Setting
+    it to a falsy value is how a person asks for a read-only grant.
+    """
+    if config.WRITE_DECLINED:
+        return False
+    return config.WRITE_ENABLED or ".writeonly" in (granted_scopes() or "")
+
+
 def _google_auth_url(challenge: str, client_id: str) -> str:
     """Build the consent URL.
 
@@ -174,7 +186,7 @@ def _google_auth_url(challenge: str, client_id: str) -> str:
                 "client_id": client_id,
                 "response_type": "code",
                 "redirect_uri": config.GOOGLE_REDIRECT_URI,
-                "scope": config.requested_scopes(),
+                "scope": config.requested_scopes(_ask_to_write()),
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 "access_type": "offline",
@@ -464,6 +476,11 @@ def setup_google_auth():
         )
         sys.exit(1)
 
+    if _ask_to_write() and not config.WRITE_ENABLED:
+        print(
+            "\nAsking to write as well, because your current sign-in can. For a read-only "
+            "one, run: GOOGLE_HEALTH_MCP_WRITE=0 google-health-mcp auth"
+        )
     print("\nOpening browser for Google authorisation...")
     print(f"If it doesn't open, visit:\n{auth_url}\n")
     webbrowser.open(auth_url)
@@ -523,7 +540,8 @@ def _finish_consent(raw):
 
     print("\nSetup complete. Register with Claude Code:")
     exe = shutil.which("google-health-mcp") or "google-health-mcp"
-    print(f"  claude mcp add -s user google-health -- {exe}")
+    write = "-e GOOGLE_HEALTH_MCP_WRITE=1 " if ".writeonly" in store.get("scope", "") else ""
+    print(f"  claude mcp add -s user google-health {write}-- {exe}")
     if "refresh_token_expires_at" in store:
         # Worth stopping the user here: it works today and breaks in a week,
         # by which time nothing connects the failure to this moment.

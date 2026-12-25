@@ -538,7 +538,7 @@ class TestFailures:
 class TestAServerErrorIsRetried:
     """A request answered with 500, 502 or 503 is sent again before the error is reported.
 
-    Every request here is a read, so repeating one is safe. One that keeps
+    Every request in this class is a read, so repeating one is safe. One that keeps
     failing past the last wait raises exactly what it raised before, so an
     outage is still reported as one.
     """

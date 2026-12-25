@@ -4,8 +4,10 @@ All fixtures use fictional data and fixed past dates (2026-03-10 / 2026-03-15).
 """
 
 import contextlib
+import http.client
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -1253,13 +1255,13 @@ class TestAFailedDeleteIsNeverASuccess:
             ),
             (
                 {"done": True, "error": _SENTINEL_BODY["error"]},
-                "Operation failed for exercise batchDelete",
+                f"Operation failed for exercise batchDelete. {_uncertain('deleted')}",
             ),
             (
                 {"done": False, "name": "operations/SENTINEL-7f3a"},
                 f"Google did not confirm the exercise batchDelete. {_uncertain('deleted')}",
             ),
-            # The maintainer's two: neither is a confirmation.
+            # Neither of these is a confirmation.
             ({}, f"Google did not confirm the exercise batchDelete. {_uncertain('deleted')}"),
             (
                 {"response": _deleted_reply("exercise", "w")["response"]},
@@ -1312,11 +1314,12 @@ class TestAFailedDeleteIsNeverASuccess:
         )
         with pytest.raises(ToolError, match="Google refused the request") as exc_info:
             await log_tools.health_delete_logged_entry(data_type="exercise", entry_id="w")
-        assert "SENTINEL" not in str(exc_info.value)
+        # Lower-cased, as the classifier reads it.
+        assert "sentinel" not in str(exc_info.value).lower()
         assert len(calls) == 1
 
-    async def test_a_create_still_says_recorded(self, monkeypatch):
-        """The delete wording is the delete's alone."""
+    async def test_a_create_says_recorded_and_names_the_read_that_settles_it(self, monkeypatch):
+        """The delete wording is the delete's alone, and the date is the entry's own."""
         _write_creds()
         monkeypatch.setattr(config, "WRITE_ENABLED", True)
         monkeypatch.setattr(
@@ -1327,7 +1330,10 @@ class TestAFailedDeleteIsNeverASuccess:
                 exercise_type="RUNNING", start="2026-03-10 07:00", duration_minutes=30
             )
         assert str(exc_info.value.__cause__) == (
-            f"API error 500 for exercise create. {_uncertain('recorded')}"
+            "API error 500 for exercise create. The entry may or may not have been recorded. "
+            "Before trying again, call health_get_exercises with start_date and end_date "
+            "2026-03-10 and live=True (on a day that holds imported workouts it will not "
+            "appear there: look in the Google Health app instead)."
         )
 
     async def test_a_delete_of_an_entry_that_is_gone_is_not_found(self, monkeypatch):
@@ -1413,7 +1419,7 @@ class TestTheSearchFilter:
         )
         reply = json.loads(await log_tools.health_search_foods(query="oats"))
         assert reply["count"] == 0
-        assert len(calls) == api.SEARCH_MAX_PAGES
+        assert len(calls) == 5
 
     async def test_a_refused_filter_says_so_and_nothing_more(self, monkeypatch):
         _write_creds(scope=_READ_SCOPES)
@@ -1441,8 +1447,8 @@ def test_the_write_gate_covers_exactly_these_tools():
     }
 
 
-class TestWhatTheMutationRunFound:
-    """Behaviours a local mutation run showed no test pinned."""
+class TestTheDetailsOfEachRequest:
+    """Seconds, limits, parameter names, ids and retries."""
 
     async def test_seconds_in_a_local_time_are_kept(self, monkeypatch, utc_plus_one):
         _write_creds()
@@ -1629,12 +1635,13 @@ class TestEveryOffsetIsSentAsItIs:
         assert reply["note"] == (
             "The local cache was not changed, and a sync fetches only the last few days. "
             f"To see this workout, call health_get_exercises with start_date and end_date "
-            f"{start[:10]} and live=True."
+            f"{start[:10]} and live=True (on a day that holds imported workouts it will not "
+            "appear there: look in the Google Health app instead)."
         )
 
 
-class TestTheMaintainersSecondReview:
-    """Gaps found in review after the mutation run."""
+class TestTheServingSent:
+    """The amount reaches Google as given, in a unit the food has."""
 
     async def test_one_and_a_half_servings_are_sent_as_one_and_a_half(self, monkeypatch):
         _write_creds()
@@ -1683,6 +1690,246 @@ class TestTheMaintainersSecondReview:
         assert isinstance(exc_info.value.__cause__, InvalidEntryError)
         assert len(calls) == 1  # The catalog lookup, and no write.
 
-    def test_the_scope_constant_is_read_only_whatever_the_environment(self, monkeypatch):
-        """GOOGLE_HEALTH_MCP_WRITE=1 exported must not change what the suite checks."""
-        assert config.GOOGLE_SCOPES == config.requested_scopes(write_enabled=False)
+
+#: The real clock, taken before `_fixed_clock` replaces it.
+_REAL_NOW = log_tools._now_local
+
+_CREATED_WORKOUT = {"done": True, "response": {"name": "users/1/dataTypes/exercise/dataPoints/w"}}
+
+
+def _food_posts(monkeypatch) -> list:
+    """Answer the catalog lookup and the create, returning the bodies posted."""
+    posted = []
+
+    def fake_urlopen(req, timeout=30):
+        if "/dataTypes/food/dataPoints/" in req.full_url:
+            return _fake_http_response(_fake_catalog_food_point("7001"))
+        posted.append(json.loads(req.data.decode()))
+        return _fake_http_response(
+            {"done": True, "response": {"name": "users/1/dataTypes/nutrition-log/dataPoints/f"}}
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    return posted
+
+
+class TestLocalTimeAsThePersonLivesIt:
+    """The clock itself, a change of offset, and an entry near midnight."""
+
+    def test_now_is_this_moment_in_the_local_zone(self):
+        with _in_zone("Etc/GMT+8"):
+            now = _REAL_NOW()
+        assert now.utcoffset() == timedelta(hours=-8)
+        assert abs(now - datetime.now(timezone.utc)) < timedelta(minutes=1)
+
+    async def test_a_workout_across_a_clock_change_keeps_its_length(self, monkeypatch):
+        """Each end carries its own offset, and neither takes today's."""
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, _CREATED_WORKOUT))
+        with _in_zone("America/Los_Angeles"):  # Clocks went forward at 02:00 on 2026-03-08.
+            await log_tools.health_log_workout("HIKING", "2026-03-07 23:30", 240)
+        ((_, body),) = calls
+        assert body["exercise"]["interval"] == {
+            "startTime": "2026-03-08T07:30:00Z",
+            "startUtcOffset": "-28800s",
+            "endTime": "2026-03-08T11:30:00Z",
+            "endUtcOffset": "-25200s",
+        }
+
+    async def test_a_late_meal_is_dated_by_the_local_day(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        _food_posts(monkeypatch)
+        with _in_zone("Etc/GMT+8"):  # Already the 11th in UTC.
+            reply = json.loads(
+                await log_tools.health_log_food("7001", 80, "147", time="2026-03-10 23:30")
+            )
+        assert reply["date"] == "2026-03-10"
+        assert "end_date 2026-03-10," in reply["note"]
+
+
+class TestAnUnknownResultIsNeverAPlainFailure:
+    """Whatever may have been saved says so, once, and is not sent again."""
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            _fake_http_error(504),
+            _fake_http_error(408),
+            _fake_http_error(499),
+            _fake_http_error(524),
+            http.client.IncompleteRead(b""),
+            OSError("connection reset"),
+            {"done": True, "error": {"code": 4}},
+            {**_CREATED_WORKOUT, "done": "false"},
+        ],
+        ids=[
+            "504",
+            "408",
+            "499",
+            "524",
+            "cut off",
+            "network",
+            "operation deadline",
+            "done as text",
+        ],
+    )
+    def test_a_create_warns_and_is_sent_once(self, monkeypatch, answer):
+        _write_creds()
+        calls = []
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting(calls, answer))
+        with pytest.raises(api.HealthAPIError) as exc_info:
+            api.create_google_data_point("exercise", {"exercise": {}})
+        assert str(exc_info.value).endswith(_uncertain("recorded"))
+        assert len(calls) == 1
+
+    def test_an_empty_error_field_is_no_error(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(
+            urllib.request, "urlopen", _urlopen_counting([], {**_CREATED_WORKOUT, "error": None})
+        )
+        assert api.create_google_data_point("exercise", {"exercise": {}}) == "w"
+
+    async def test_an_unknown_meal_names_its_own_date(self, monkeypatch):
+        _write_creds()
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+
+        def fake_urlopen(req, timeout=30):
+            if "/dataTypes/food/dataPoints/" in req.full_url:
+                return _fake_http_response(_fake_catalog_food_point("7001"))
+            raise OSError("connection reset")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        with pytest.raises(ToolError, match="may or may not have been recorded") as exc_info:
+            await log_tools.health_log_food("7001", 80, "147", time="2026-03-01 08:00")
+        assert (
+            "call health_get_food_log with start_date and end_date 2026-03-01, "
+            "include_entries=True and live=True." in str(exc_info.value)
+        )
+
+    @pytest.mark.parametrize(
+        "points",
+        [
+            _deleted_reply("exercise", "9123")["response"]["dataPoints"],
+            _deleted_reply("exercise", "1234")["response"]["dataPoints"],
+            _deleted_reply("nutrition-log", "123")["response"]["dataPoints"],
+            [],
+            ["123"],
+            None,
+        ],
+        ids=["ends alike", "starts alike", "another type", "empty", "not a point", "absent"],
+    )
+    def test_a_delete_that_lists_only_a_near_miss_is_unknown(self, monkeypatch, points):
+        _write_creds()
+        response = {} if points is None else {"dataPoints": points}
+        monkeypatch.setattr(
+            urllib.request, "urlopen", _urlopen_counting([], {"done": True, "response": response})
+        )
+        with pytest.raises(api.HealthAPIError) as exc_info:
+            api.delete_google_data_point("exercise", "123")
+        assert str(exc_info.value).endswith(_uncertain("deleted"))
+
+
+class TestWhatAWriteNeedsAndLeavesBehind:
+    """One permission is enough for its own type, and nothing of an entry is logged."""
+
+    async def test_the_nutrition_scope_alone_logs_food(self, monkeypatch):
+        _write_creds(scope=f"{_READ_SCOPES} {config.GOOGLE_SCOPE_PREFIX}nutrition.writeonly")
+        monkeypatch.setattr(config, "WRITE_ENABLED", True)
+        posted = _food_posts(monkeypatch)
+        await log_tools.health_log_food("7001", 80, "147", time="2026-03-10 08:00")
+        assert len(posted) == 1
+
+    def test_nothing_sent_or_answered_reaches_the_log(self, monkeypatch, caplog):
+        _write_creds()
+        caplog.set_level(logging.DEBUG)
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting([], _CREATED_WORKOUT))
+        api.create_google_data_point("exercise", {"exercise": {"notes": "SENTINEL"}})
+        assert "SENTINEL" not in caplog.text
+        assert "users/1" not in caplog.text
+
+    def test_with_writing_off_no_tool_names_a_write_tool(self):
+        """A read-only install must not be told to call a tool it does not have."""
+        script = (
+            "import asyncio, json, google_health_mcp.cli\n"
+            "from google_health_mcp.mcp_instance import mcp\n"
+            "tools = asyncio.run(mcp.list_tools())\n"
+            "print(json.dumps([t.name + ' ' + t.description for t in tools]))"
+        )
+        env = {k: v for k, v in os.environ.items() if k != "GOOGLE_HEALTH_MCP_WRITE"}
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, env=env
+        )
+        assert result.returncode == 0, result.stderr
+        assert "health_get_food_log" in result.stdout
+        for tool in log_tools._WRITE_TOOLS:
+            assert tool.__name__ not in result.stdout
+
+
+class TestSigningInAgainKeepsWriting:
+    """`auth` is usually run in a shell that does not carry GOOGLE_HEALTH_MCP_WRITE."""
+
+    @pytest.mark.parametrize(
+        "scope,asked",
+        [
+            (_ALL_SCOPES, True),
+            (f"{_READ_SCOPES} {config.GOOGLE_SCOPE_PREFIX}nutrition.writeonly", True),
+            (_READ_SCOPES, False),
+            (None, False),
+        ],
+        ids=["both held", "one held", "reads only", "not recorded"],
+    )
+    def test_a_grant_that_can_write_is_asked_for_again(self, monkeypatch, scope, asked):
+        _write_creds(scope=scope)
+        url = auth._google_auth_url("challenge", "client-id")
+        assert ("nutrition.writeonly" in url) is asked
+        assert ("activity_and_fitness.writeonly" in url) is asked
+
+    @pytest.mark.parametrize(
+        "scope,enabled,told",
+        [(_ALL_SCOPES, False, True), (_ALL_SCOPES, True, False), (_READ_SCOPES, False, False)],
+        ids=["kept", "writing on", "reads only"],
+    )
+    def test_it_says_when_it_asks_to_write_unprompted(
+        self, monkeypatch, capsys, scope, enabled, told
+    ):
+        _write_creds(scope=scope)
+        monkeypatch.setattr(config, "WRITE_ENABLED", enabled)
+        monkeypatch.setattr(auth, "_CallbackServer", lambda *_args: MagicMock())
+        monkeypatch.setattr(auth.webbrowser, "open", lambda _url: True)
+        with pytest.raises(SystemExit):
+            auth.setup_google_auth()
+        assert ("run: GOOGLE_HEALTH_MCP_WRITE=0 " in capsys.readouterr().out) is told
+
+    @pytest.mark.parametrize(
+        "value,declined", [("0", True), ("off", True), ("", False), ("flase", False)]
+    )
+    def test_only_an_explicit_no_gives_the_write_scopes_up(self, value, declined):
+        """In a fresh process, since the variable is read at import."""
+        _write_creds(scope=_ALL_SCOPES)
+        script = (
+            "from google_health_mcp import auth\n"
+            "print('writeonly' in auth._google_auth_url('challenge', 'client-id'))"
+        )
+        env = {
+            **os.environ,
+            "GOOGLE_HEALTH_MCP_WRITE": value,
+            "GOOGLE_HEALTH_MCP_CONFIG_DIR": str(config.GOOGLE_TOKENS_PATH.parent),
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, env=env
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(not declined)
+
+    @pytest.mark.parametrize("scope,can_write", [(_ALL_SCOPES, True), (_READ_SCOPES, False)])
+    def test_the_command_to_register_matches_what_was_granted(
+        self, monkeypatch, capsys, scope, can_write
+    ):
+        monkeypatch.setattr(config, "WRITE_ENABLED", not can_write)
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_counting([], {}))
+        auth._finish_consent({"access_token": "a", "refresh_token": "r", "scope": scope})
+        said = capsys.readouterr().out
+        assert ("google-health -e GOOGLE_HEALTH_MCP_WRITE=1 -- " in said) is can_write

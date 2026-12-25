@@ -3,8 +3,8 @@
 Tools here, food catalog search included, are registered on the MCP server
 only when `GOOGLE_HEALTH_MCP_WRITE` is truthy (`config.WRITE_ENABLED`). They
 write straight to the Google Health API without touching the local SQLite
-cache; new or deleted entries appear via `live=True` or the next sync, keeping
-cache reconciliation rules intact.
+cache, keeping its reconciliation rules intact; each reply names the read that
+shows the change.
 """
 
 import re
@@ -46,8 +46,7 @@ _ENTRY_ID = re.compile(r"[A-Za-z0-9_-]+")
 #: Sanity limits. They catch typos and invented values, not physiology.
 #: A timestamp may sit this far ahead of now, for a slightly fast clock.
 MAX_FUTURE_SKEW = timedelta(minutes=5)
-#: How far back an entry may be dated: the read tools' default 30-day window,
-#: so whatever is written can be found, and deleted, with a default read.
+#: How far back an entry may be dated.
 MAX_LOOKBACK = timedelta(days=30)
 MAX_WORKOUT_MINUTES = 24 * 60
 MAX_WORKOUT_KCAL = 10_000
@@ -61,17 +60,19 @@ MAX_QUERY_LENGTH = 100
 _CACHE_NOTE = "The local cache was not changed, and a sync fetches only the last few days."
 
 
-def _see_food_note(day: str) -> str:
+def _read_food(day: str) -> str:
     return (
-        f"{_CACHE_NOTE} To see this entry, call health_get_food_log with start_date and "
-        f"end_date {day}, include_entries=True and live=True."
+        f"call health_get_food_log with start_date and end_date {day}, "
+        "include_entries=True and live=True"
     )
 
 
-def _see_workout_note(day: str) -> str:
+def _read_workout(day: str) -> str:
+    # The sync adds no Google workout to a day another provider recorded.
     return (
-        f"{_CACHE_NOTE} To see this workout, call health_get_exercises with start_date and "
-        f"end_date {day} and live=True."
+        f"call health_get_exercises with start_date and end_date {day} and live=True "
+        "(on a day that holds imported workouts it will not appear there: look in the "
+        "Google Health app instead)"
     )
 
 
@@ -317,8 +318,9 @@ async def health_log_food(
         "dataSource": {"recordingMethod": "MANUAL"},
         "nutritionLog": nutrition_log,
     }
+    day = start_dt.date().isoformat()
     entry_id, response = await anyio.to_thread.run_sync(
-        lambda: api.create_google_data_point_response("nutrition-log", payload)
+        lambda: api.create_google_data_point_response("nutrition-log", payload, _read_food(day))
     )
     logged = response.get("nutritionLog")
     logged_nl = logged if isinstance(logged, dict) else {}
@@ -330,7 +332,7 @@ async def health_log_food(
     result: dict = {
         "data_type": "nutrition-log",
         "entry_id": entry_id,
-        "date": start_dt.date().isoformat(),
+        "date": day,
         "food_id": food_id,
         "food_name": logged_nl.get("foodDisplayName") or catalog_food.get("name"),
         "serving": {
@@ -357,7 +359,7 @@ async def health_log_food(
         fat_g = api._clean_number(fat.get("grams"))
         if fat_g is not None:
             result["fat_g"] = fat_g
-    result["note"] = _see_food_note(result["date"])
+    result["note"] = f"{_CACHE_NOTE} To see this entry, {_read_food(day)}."
     return format_response(result)
 
 
@@ -446,15 +448,16 @@ async def health_log_workout(
         "dataSource": {"recordingMethod": "MANUAL"},
         "exercise": exercise,
     }
+    day = start_dt.date().isoformat()
     entry_id = await anyio.to_thread.run_sync(
-        lambda: api.create_google_data_point("exercise", payload)
+        lambda: api.create_google_data_point("exercise", payload, _read_workout(day))
     )
     return format_response(
         {
             "data_type": "exercise",
             "entry_id": entry_id,
-            "date": start_dt.date().isoformat(),
-            "note": _see_workout_note(start_dt.date().isoformat()),
+            "date": day,
+            "note": f"{_CACHE_NOTE} To see this workout, {_read_workout(day)}.",
         }
     )
 
