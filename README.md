@@ -126,7 +126,7 @@ Offline and read-only: it reports which paths resolved where, whether the creden
 
 ```json
 {
-  "version": "1.14.0",
+  "version": "1.15.0",
   "findings": [
     {
       "check": "stopped-series",
@@ -317,7 +317,7 @@ By default the server is strictly read-only: it requests only `.readonly` scopes
    GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp auth
    ```
 
-   A later `google-health-mcp auth` asks for the write scopes again if your current sign-in holds one, even without the variable. For a read-only sign-in, run `GOOGLE_HEALTH_MCP_WRITE=0 google-health-mcp auth`. To withdraw the permission from Google altogether, remove the app's access as under [Removing your data](#removing-your-data), then run `auth` again.
+   A later `google-health-mcp auth` asks for the write scopes again if your current sign-in holds one, even without the variable. For a read-only sign-in, run `GOOGLE_HEALTH_MCP_WRITE=0 google-health-mcp auth`. To withdraw the permission from Google altogether, first remove the app's access as under [Removing your data](#removing-your-data), then run that same command.
 
 3. **Pass `GOOGLE_HEALTH_MCP_WRITE=1` in your MCP client's environment** for this server. Run `GOOGLE_HEALTH_MCP_WRITE=1 google-health-mcp doctor` to verify both write scopes are granted.
 
